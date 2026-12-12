@@ -7,7 +7,9 @@ import { RoundStore, decisionTool } from '../index.js'
 function args(overrides = {}) {
   return {
     decision: 'Which surface?',
-    variants: [{ id: 'a', path: 'tests/fixtures/outcome-first.html', recommendation: 'It is the surface we have.', cost: ['B is gone.'] }],
+    variants: [
+      { id: 'a', path: 'tests/fixtures/outcome-first.html', why: 'It is the surface we have.', recommended: true, cost: ['B is gone.'] },
+    ],
     ...overrides,
   }
 }
@@ -141,4 +143,55 @@ test('a round decided after the job settles is not settled twice', async () => {
   // A second settlement attempt must not replace the first outcome.
   jobs.starts[0].hooks.cancel('late')
   assert.equal(await jobs.starts[0].hooks.done, outcome)
+})
+
+/** A subagent execution face: the live header is what classifies it. */
+function subagentExec(id, parentSession = 'root-1') {
+  const run = execFor(id)
+  run.agent.session = {
+    header: { id, parentSession, origin: 'subagent', delegationDepth: 1 },
+  }
+  return run
+}
+
+test('the plugin deliberately does not register a job for a subagent (the job dies with it)', async () => {
+  const store = new RoundStore()
+  const jobs = fakeJobs()
+  const tool = decisionTool(store, { get: (name) => (name === 'jobs' ? jobs : undefined) })
+
+  const pending = tool.execute(args({ blocking: false }), subagentExec('child-1'))
+  for (let attempt = 0; attempt < 200 && store.openRounds().length === 0; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  const [round] = store.openRounds()
+  assert.ok(round, 'the round is published')
+  // A job owned by a subagent is cancelled by the jobs service when that
+  // subagent is disposed, so the plugin holds the round for the answer instead.
+  assert.equal(
+    jobs.starts.length,
+    0,
+    'the plugin deliberately does not register a job for a subagent (the job dies with it)',
+  )
+  assert.equal(round.jobId, undefined, 'and the round records no job it does not have')
+
+  store.decide(round.id, { verdict: 'accept', selected: 'a', comments: [], note: '' })
+  const result = await pending
+  assert.equal(result.status, 'decided')
+  assert.equal(result.verdict, 'accept')
+  assert.equal(result.downgraded, true, 'the downgrade is explicit in the result')
+})
+
+test('a subagent’s blocking:false needs no jobs service at all', async () => {
+  const store = new RoundStore()
+  const tool = decisionTool(store, { get: () => undefined })
+
+  const pending = tool.execute(args({ blocking: false }), subagentExec('child-2'))
+  for (let attempt = 0; attempt < 200 && store.openRounds().length === 0; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  const [round] = store.openRounds()
+  assert.ok(round, 'a subagent round does not need the jobs service')
+  store.decide(round.id, { verdict: 'accept', selected: 'a', comments: [], note: '' })
+  const result = await pending
+  assert.equal(result.downgraded, true)
 })

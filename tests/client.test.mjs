@@ -224,7 +224,7 @@ function plain(value) {
   return JSON.parse(JSON.stringify(value))
 }
 
-test('the recommendation and its cost sit inside the card, above the fidelity rows', () => {
+test('each variant carries its own why and cost inside the card, above the fidelity rows', () => {
   const runtime = statefulReact()
   const client = loadClient(runtime.React)
   const round = {
@@ -242,30 +242,138 @@ test('the recommendation and its cost sit inside the card, above the fidelity ro
         real: ['the panel'],
         mocked: [],
         omitted: [],
-        recommendation: 'It is the smaller change.',
+        why: 'It is the smaller change.',
+        recommended: true,
         cost: ['B is lost.', 'C waits.'],
       },
-      { id: 'b', label: 'B', html: '<h1>B</h1>', note: '', real: [], mocked: [], omitted: [] },
+      {
+        id: 'b',
+        label: 'B',
+        html: '<h1>B</h1>',
+        note: '',
+        real: [],
+        mocked: [],
+        omitted: [],
+        why: 'It keeps the outcome first.',
+        recommended: false,
+      },
     ],
     status: 'open',
     createdAt: Date.now(),
   }
   const tree = runtime.render(client.__test.DecisionView, { round, sent: null, onSent() {} })
   const card = findNode(tree, (node) => node.props && node.props.role === 'button' && node.props['aria-pressed'] === true)
-  assert.ok(card, 'the variant that carries the recommendation starts selected')
+  assert.ok(card, 'the variant that sets recommended:true starts selected')
   const text = textOf(card)
   const why = text.indexOf('why')
   const cost = text.indexOf('cost')
   const real = text.indexOf('real')
-  assert.ok(why !== -1, `the card carries the recommendation: ${text}`)
+  assert.ok(why !== -1, `the card carries its own why: ${text}`)
   assert.ok(text.includes('It is the smaller change.'), 'the reason reads inside the card')
   assert.ok(cost > why, 'the cost follows the reason')
   assert.ok(text.includes('C waits.'), 'every cost line is shown, not just the first')
   assert.ok(real > cost, 'the fidelity rows come last')
 })
 
+test('both cards show their why, and only the recommended card carries the mark', () => {
+  const runtime = statefulReact()
+  const client = loadClient(runtime.React)
+  const round = {
+    id: 'r1',
+    kind: 'decision',
+    sessionId: 'session-1',
+    decision: 'Which one?',
+    context: '',
+    variants: [
+      { id: 'a', label: 'A', html: '<h1>A</h1>', note: '', real: [], mocked: [], omitted: [], why: 'It is the smaller change.', recommended: true, cost: [] },
+      { id: 'b', label: 'B', html: '<h1>B</h1>', note: '', real: [], mocked: [], omitted: [], why: 'It keeps the outcome first.', recommended: false, cost: [] },
+    ],
+    status: 'open',
+    createdAt: 1,
+  }
+  const tree = runtime.render(client.__test.DecisionView, { round, sent: null, onSent() {} })
+  const cards = []
+  const walk = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      node.forEach(walk)
+      return
+    }
+    if (node.type === 'div' && node.props && node.props.role === 'button' && node.props['aria-pressed'] !== undefined) {
+      cards.push(node)
+    }
+    for (const child of node.children || []) walk(child)
+  }
+  walk(tree)
+  assert.equal(cards.length, 2, 'one card per variant')
+
+  assert.ok(textOf(cards[0]).includes('It is the smaller change.'), 'the recommended card shows its own why')
+  assert.ok(textOf(cards[0]).includes('Recommended'), 'and carries the mark')
+  assert.ok(textOf(cards[1]).includes('It keeps the outcome first.'), 'the other card shows its own why too')
+  assert.ok(!textOf(cards[1]).includes('Recommended'), 'but no mark: the recommendation is a property of one card')
+})
+
+test('an old round without why or recommended still renders: its recommendation is the why and the mark', () => {
+  const runtime = statefulReact()
+  const client = loadClient(runtime.React)
+  const round = {
+    id: 'r-old',
+    kind: 'decision',
+    sessionId: 'session-1',
+    decision: 'Which one?',
+    context: '',
+    // The shape a round stored before the schema split travels with: one sentence
+    // on the variant it recommended, and no boolean.
+    variants: [
+      { id: 'a', label: 'A', html: '<h1>A</h1>', recommendation: 'It is the smaller change.' },
+      { id: 'b', label: 'B', html: '<h1>B</h1>' },
+    ],
+    status: 'open',
+    createdAt: 1,
+  }
+  const tree = runtime.render(client.__test.DecisionView, { round, sent: null, onSent() {} })
+  const selected = findNode(tree, (node) => node.props && node.props.role === 'button' && node.props['aria-pressed'] === true)
+  assert.ok(selected, 'the old recommended variant is still the seeded selection')
+  const text = textOf(selected)
+  assert.ok(text.includes('It is the smaller change.'), 'the old sentence reads as the why')
+  assert.ok(text.includes('Recommended'), 'and the card is marked recommended')
+  assert.ok(textOf(tree).includes('Accept A'), 'the accept verb names the variant the old round recommended')
+
+  const cards = []
+  const walk = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      node.forEach(walk)
+      return
+    }
+    if (node.type === 'div' && node.props && node.props.role === 'button' && node.props['aria-pressed'] !== undefined) cards.push(node)
+    for (const child of node.children || []) walk(child)
+  }
+  walk(tree)
+  const other = cards.find((card) => card !== selected)
+  assert.ok(other, 'the other variant still draws')
+  assert.equal(textOf(other).includes('Recommended'), false, 'a variant with no old sentence is not invented as recommended')
+})
+
+test('a subagent round says where it came from, and a root round does not', () => {
+  const runtime = statefulReact()
+  const client = loadClient(runtime.React)
+  const base = { id: 'r1', kind: 'decision', sessionId: 'child', decision: 'Which one?', context: '', variants: [] }
+  const child = {
+    ...base,
+    session: { id: 'child', parentSession: 'root', origin: 'subagent', delegationDepth: 1, lineage: ['root'] },
+  }
+  const root = {
+    ...base,
+    sessionId: 'root',
+    session: { id: 'root', parentSession: null, origin: 'root', delegationDepth: 0, lineage: [] },
+  }
+  assert.ok(textOf(runtime.render(client.__test.Header, { round: child })).includes('From a subagent'))
+  assert.equal(textOf(runtime.render(client.__test.Header, { round: root })).includes('From a subagent'), false)
+})
+
 function makeCtx() {
-  const calls = { openTab: [], registered: [], bodies: [], titles: [], nodes: [] }
+  const calls = { openTab: [], registered: [], bodies: [], titles: [], nodes: [], dots: [], pending: [] }
   let mounted = 'session-1'
   const mountedListeners = new Set()
   const ctx = {
@@ -288,6 +396,7 @@ function makeCtx() {
         if (options.name === 'sidebar.right.pane.tab') calls.bodies.push({ options, component })
         if (options.name === 'sidebar.right.pane.tab.title') calls.titles.push({ options, component })
         if (options.name === 'conversation.chat.node') calls.nodes.push({ options, component })
+        if (options.name === 'sidebar.session.row.leading') calls.dots.push({ options, component })
         return () => {}
       },
     },
@@ -305,7 +414,10 @@ function makeCtx() {
     },
     uiSession: {
       registerPendingInteraction() {
-        return () => () => {}
+        return (data) => {
+          calls.pending.push(data)
+          return () => {}
+        }
       },
     },
   }
@@ -370,7 +482,7 @@ test('adding a comment never passes a string style to a host element', () => {
     sessionId: 'session-1',
     decision: 'Should this ship?',
     context: '',
-    variants: [{ id: 'a', label: 'A', html: '<h1>A</h1>', note: '', real: [], mocked: [], omitted: [], recommendation: 'It is the smaller change.', cost: ['B is lost.'] }],
+    variants: [{ id: 'a', label: 'A', html: '<h1>A</h1>', note: '', real: [], mocked: [], omitted: [], why: 'It is the smaller change.', recommended: true, cost: ['B is lost.'] }],
     status: 'open',
     createdAt: Date.now(),
   }
@@ -407,7 +519,7 @@ test('Ctrl+Enter adds the comment and plain Enter does not', () => {
     sessionId: 'session-1',
     decision: 'Should this ship?',
     context: '',
-    variants: [{ id: 'a', label: 'A', html: '<h1>A</h1>', note: '', real: [], mocked: [], omitted: [], recommendation: 'It is the smaller change.', cost: ['B is lost.'] }],
+    variants: [{ id: 'a', label: 'A', html: '<h1>A</h1>', note: '', real: [], mocked: [], omitted: [], why: 'It is the smaller change.', recommended: true, cost: ['B is lost.'] }],
     status: 'open',
     createdAt: Date.now(),
   }
@@ -572,6 +684,47 @@ test('a round event opens a tab only for the mounted conversation', () => {
   assert.equal(calls.openTab[0].options.params.roundId, 'r1')
 })
 
+test('a subagent round opens its ancestor’s tab and waits on that row', () => {
+  const runtime = statefulReact()
+  runtime.React.useReducer = (reducer, initial) => [initial, () => {}]
+  const client = loadClient(runtime.React)
+  const { ctx, calls, select } = makeCtx()
+  client.apply(ctx)
+
+  const child = {
+    id: 'r-child',
+    sessionId: 'child-1',
+    session: { id: 'child-1', parentSession: 'session-1', origin: 'subagent', delegationDepth: 1, lineage: ['session-1'] },
+    decision: 'From the child?',
+    kind: 'decision',
+    createdAt: 1,
+  }
+  FakeEventSource.last.emit('round', child)
+  FakeEventSource.last.emit('round', {
+    id: 'r-other',
+    sessionId: 'other-1',
+    session: { id: 'other-1', parentSession: null, origin: 'root', delegationDepth: 0, lineage: [] },
+    decision: 'Elsewhere?',
+    kind: 'decision',
+    createdAt: 9,
+  })
+
+  assert.equal(calls.openTab.length, 1, 'only the ancestor’s round opens')
+  assert.equal(calls.openTab[0].options.params.roundId, 'r-child')
+  assert.equal(calls.pending.length, 2, 'both rounds are pending somewhere')
+  assert.equal(calls.pending[0].sessionId, 'session-1', 'the warning lands on the visible conversation, not the subagent')
+
+  const dot = calls.dots[0].component
+  assert.ok(dot({ sessionId: 'session-1' }), 'the root row carries the pending dot')
+  assert.ok(dot({ sessionId: 'child-1' }), 'and so does the subagent’s own row')
+  assert.equal(dot({ sessionId: 'stranger' }), null, 'a conversation the round does not belong to has no dot')
+
+  calls.openTab.length = 0
+  select('session-1')
+  assert.equal(calls.openTab.length, 1, 'the waiting round surfaces with its ancestor conversation')
+  assert.equal(calls.openTab[0].options.params.roundId, 'r-child')
+})
+
 test('a round that opened in the background surfaces when its conversation comes back', () => {
   const client = loadClient()
   const { ctx, calls, select } = makeCtx()
@@ -636,7 +789,7 @@ test('a Clarity tab with no round id asks the host for this conversation’s rou
     sessionId: 's2',
     decision: 'Which one?',
     context: '',
-    variants: [{ id: 'a', label: 'A', html: '<h1>A</h1>', recommendation: 'It is the smaller change.', cost: ['B is lost.'] }],
+    variants: [{ id: 'a', label: 'A', html: '<h1>A</h1>', why: 'It is the smaller change.', recommended: true, cost: ['B is lost.'] }],
     status: 'open',
     createdAt: 1,
   }
@@ -658,6 +811,39 @@ test('a Clarity tab with no round id asks the host for this conversation’s rou
   assert.ok(header, 'the conversation’s round is shown')
 })
 
+test('the tab reads a subagent round the host serves to this conversation', async () => {
+  const client = loadClient()
+  const child = {
+    id: 'r-child',
+    kind: 'decision',
+    sessionId: 'child',
+    session: { id: 'child', parentSession: 's', origin: 'subagent', delegationDepth: 1, lineage: ['s'] },
+    decision: 'From the child?',
+    context: '',
+    variants: [],
+    status: 'open',
+    createdAt: 1,
+  }
+  const other = {
+    ...child,
+    id: 'r-other',
+    sessionId: 'other',
+    session: { id: 'other', parentSession: null, origin: 'root', delegationDepth: 0, lineage: [] },
+    decision: 'Elsewhere?',
+    createdAt: 9,
+  }
+  const props = {
+    sessionId: 's',
+    history: historyOf(chatOf([])),
+    navigate() {},
+    useTabInfo: () => ({ tab: { navigation: { params: { roundId: 'r-child' } } } }),
+  }
+  const { tree, client: panel } = await renderTab(props, [other, child])
+  const view = findNode(tree, (node) => node.type === panel.__test.DecisionView)
+  assert.ok(view, 'the subagent round is on screen')
+  assert.equal(view.props.round.id, 'r-child', 'not the unrelated one, even though it is newer')
+})
+
 test('a comment typed but never added travels with the decision', async () => {
   const runtime = statefulReact()
   const bodies = []
@@ -671,7 +857,7 @@ test('a comment typed but never added travels with the decision', async () => {
     sessionId: 'session-1',
     decision: 'Should this ship?',
     context: '',
-    variants: [{ id: 'a', label: 'A', html: '<h1>A</h1>', note: '', real: [], mocked: [], omitted: [], recommendation: 'It is the smaller change.', cost: ['B is lost.'] }],
+    variants: [{ id: 'a', label: 'A', html: '<h1>A</h1>', note: '', real: [], mocked: [], omitted: [], why: 'It is the smaller change.', recommended: true, cost: ['B is lost.'] }],
     status: 'open',
     createdAt: Date.now(),
   }
@@ -713,8 +899,8 @@ test('the action row names the variant each verb acts on', () => {
     decision: 'Which one?',
     context: '',
     variants: [
-      { id: 'a', label: 'A', html: '<h1>A</h1>', note: '', real: [], mocked: [], omitted: [] },
-      { id: 'b', label: 'B', html: '<h1>B</h1>', note: '', real: [], mocked: [], omitted: [], recommendation: 'It is the smaller change.', cost: ['A is lost.'] },
+      { id: 'a', label: 'A', html: '<h1>A</h1>', note: '', real: [], mocked: [], omitted: [], why: 'It is the smaller change.', recommended: false },
+      { id: 'b', label: 'B', html: '<h1>B</h1>', note: '', real: [], mocked: [], omitted: [], why: 'It puts the reasons in view.', recommended: true, cost: ['A is lost.'] },
     ],
     status: 'open',
     createdAt: Date.now(),
@@ -732,7 +918,7 @@ test('the action row names the variant each verb acts on', () => {
   }
   walk(tree)
 
-  assert.ok(labels.includes('Accept B'), 'accept names the recommendation')
+  assert.ok(labels.includes('Accept B'), 'accept names the recommended variant')
   assert.ok(labels.includes('Revise B'), 'revise names the variant it would revise')
   assert.ok(labels.includes('Reject A&B'), 'reject names every variant it would reject')
   assert.ok(labels.includes('Cancel this round'), 'leaving the round says that it cancels it')
@@ -917,7 +1103,7 @@ test('the panel speaks the GUI language, and English without the service', () =>
     sessionId: 'session-1',
     decision: 'Which one?',
     context: '',
-    variants: [{ id: 'a', label: 'A', html: '<h1>A</h1>', note: '', real: [], mocked: [], omitted: [], recommendation: 'It is the smaller change.', cost: ['B is lost.'] }],
+    variants: [{ id: 'a', label: 'A', html: '<h1>A</h1>', note: '', real: [], mocked: [], omitted: [], why: 'It is the smaller change.', recommended: true, cost: ['B is lost.'] }],
     status: 'open',
     createdAt: Date.now(),
   }
@@ -979,8 +1165,8 @@ function editableRound() {
     decision: 'Should this ship?',
     context: '',
     variants: [
-      { id: 'a', label: 'A', html: '<h1>A</h1>', note: '', real: [], mocked: [], omitted: [], recommendation: 'It is the smaller change.', cost: ['B is lost.'] },
-      { id: 'b', label: 'B', html: '<h1>B</h1>', note: '', real: [], mocked: [], omitted: [], cost: ['A is lost.'] },
+      { id: 'a', label: 'A', html: '<h1>A</h1>', note: '', real: [], mocked: [], omitted: [], why: 'It is the smaller change.', recommended: true, cost: ['B is lost.'] },
+      { id: 'b', label: 'B', html: '<h1>B</h1>', note: '', real: [], mocked: [], omitted: [], why: 'It keeps the outcome first.', recommended: false, cost: ['A is lost.'] },
     ],
     status: 'open',
     createdAt: Date.now(),
@@ -1243,11 +1429,11 @@ test('junk in storage costs the draft, never the panel', () => {
 
 // --- the transcript row -----------------------------------------------------
 
-function toolCallEvent(name, callId, args) {
+function toolCallEvent(name, callId, args, time) {
   return {
     type: 'tool/call',
     seq: 10,
-    time: 1762000000000,
+    time: typeof time === 'number' ? time : 1762000000000,
     data: { name, callId, arguments: JSON.stringify(args) },
   }
 }
@@ -1302,8 +1488,8 @@ function foldDecision(definition, events) {
 const DECIDED_ARGS = {
   decision: 'Which row?',
   variants: [
-    { id: 'a', label: 'A — two lines' },
-    { id: 'b', label: 'B — with reasons' },
+    { id: 'a', label: 'A — two lines', why: 'It is the smaller change.', recommended: true },
+    { id: 'b', label: 'B — with reasons', why: 'It puts the reasons in view.', recommended: false },
   ],
 }
 
@@ -1344,7 +1530,28 @@ test('our round folds into one transcript row, and the labels come from the call
   assert.equal(node.data.comments[0].anchor.kind, 'element')
   assert.equal(node.data.comments[1].text, 'One size smaller.')
   assert.equal(node.data.note, 'Ship it.')
-  assert.equal(node.data.time, 1762000060000)
+  assert.equal(node.data.time, 1762000060000, 'the time it was answered')
+  assert.equal(node.data.openedAt, 1762000000000, 'and the time the call opened, which is what `#N` counts from')
+})
+
+test('a final rebuilt from the settlement only reaches the fold as partial', () => {
+  const client = loadClient()
+  const definition = client.__test.decisionNode
+
+  const partial = foldDecision(definition, [
+    toolCallEvent('clarity_round', 'call-1', DECIDED_ARGS),
+    toolResultEvent('call-1', { status: 'decided', roundId: 'clarity-partial', verdict: 'accept', partial: true }),
+  ])
+  assert.equal(partial.node.data.partial, true, 'the record carries the host’s marker')
+  assert.equal(partial.node.data.selected, '', 'and names no variant it never collected')
+  assert.deepEqual(plain(partial.node.data.comments), [], 'nor a comment')
+  assert.equal(partial.node.data.note, '', 'nor a note')
+
+  const full = foldDecision(definition, [
+    toolCallEvent('clarity_round', 'call-1', DECIDED_ARGS),
+    toolResultEvent('call-1', decidedPayload()),
+  ])
+  assert.equal(full.node.data.partial, false, 'a complete result is not marked, so one flag means one thing')
 })
 
 test('a round the user did not decide draws no row', () => {
@@ -1448,6 +1655,30 @@ test('the row reads as the decision, the reasons, and a copy action', () => {
   const rejectedText = textOf(runtime.render(client.__test.DecisionBubble, { node: rejected.node }))
   assert.ok(rejectedText.includes('Turned it down'), 'a rejection is recorded as one')
   assert.ok(!rejectedText.includes('variant'), `and names no variant: ${rejectedText}`)
+})
+
+test('a partial record says so in the record, the row, and the copy', async () => {
+  const runtime = effectReact()
+  const client = loadClient(runtime.React)
+  const partialNode = foldDecision(client.__test.decisionNode, [
+    toolCallEvent('clarity_round', 'call-1', DECIDED_ARGS),
+    toolResultEvent('call-1', { status: 'decided', roundId: 'clarity-partial', verdict: 'accept', partial: true }),
+  ]).node
+  const full = foldedRecord(client, 'call-2', 'clarity-full')
+
+  const recordText = textOf(await runtime.render(client.__test.RecordView, { record: partialNode.data }))
+  assert.ok(recordText.includes('Partial record: the background result was not collected'), recordText)
+  const fullRecordText = textOf(await runtime.render(client.__test.RecordView, { record: full.data }))
+  assert.ok(!fullRecordText.includes('Partial record'), 'a complete record makes no such claim')
+
+  const rowText = textOf(await runtime.render(client.__test.DecisionBubble, { node: partialNode }))
+  assert.ok(rowText.includes('Partial record: background result not collected.'), rowText)
+  const fullRowText = textOf(await runtime.render(client.__test.DecisionBubble, { node: full }))
+  assert.ok(!fullRowText.includes('Partial record'), fullRowText)
+
+  const copied = client.__test.bubbleText(partialNode.data)
+  assert.ok(copied.includes('Partial record: background result not collected.'), 'the copy does not hide it')
+  assert.ok(!client.__test.bubbleText(full.data).includes('Partial record'), 'and a complete copy says nothing')
 })
 
 test('a real-test verdict folds into one row with its observation and its shots', () => {
@@ -1599,21 +1830,30 @@ const ADVISED_ARGS = {
     {
       id: 'a',
       path: 'docs/rounds/0001/a.html',
-      recommendation: 'Smaller.',
+      why: 'Smaller.',
+      recommended: true,
       cost: ['B is lost.'],
       real: ['The bar'],
       mocked: [],
       omitted: ['Dark theme'],
     },
-    { id: 'b', label: 'B — with reasons', path: 'docs/rounds/0001/b.html', cost: ['Two lines taller.'] },
+    {
+      id: 'b',
+      label: 'B — with reasons',
+      path: 'docs/rounds/0001/b.html',
+      why: 'It puts the reasons in view.',
+      recommended: false,
+      cost: ['Two lines taller.'],
+    },
   ],
 }
 
-/** One folded record, with the round id and the result time the caller names. */
+/** One folded record, with the round id and the time the caller names. */
 function foldedRecord(client, callId, roundId, time) {
   const result = toolResultEvent(callId, decidedPayload({ roundId }))
   if (time !== undefined) result.time = time
-  const folded = foldDecision(client.__test.decisionNode, [toolCallEvent('clarity_round', callId, ADVISED_ARGS), result])
+  const call = toolCallEvent('clarity_round', callId, ADVISED_ARGS, time)
+  const folded = foldDecision(client.__test.decisionNode, [call, result])
   return folded.node
 }
 
@@ -1630,14 +1870,16 @@ test('the folded row carries what a record reads back: the advice as given, and 
     label: 'a.html',
     path: 'docs/rounds/0001/a.html',
     note: '',
-    recommendation: 'Smaller.',
+    why: 'Smaller.',
+    recommended: true,
     cost: ['B is lost.'],
     real: ['The bar'],
     mocked: [],
     omitted: ['Dark theme'],
   })
   assert.equal(data.variants[1].label, 'B — with reasons')
-  assert.equal(data.variants[1].recommendation, '', 'only the recommended variant carries a sentence')
+  assert.equal(data.variants[1].why, 'It puts the reasons in view.', 'every variant carries its own why')
+  assert.equal(data.variants[1].recommended, false, 'only the recommended variant sets the flag')
 
   const placed = foldDecision(client.__test.decisionNode, [
     toolCallEvent('clarity_round', 'call-1', ADVISED_ARGS),
@@ -1645,6 +1887,70 @@ test('the folded row carries what a record reads back: the advice as given, and 
   ])
   assert.equal(placed.node.data.comments[0].variantId, 'b', 'a comment keeps the variant it was made on')
   assert.equal(data.comments[0].variantId, undefined, 'a comment without one claims none')
+})
+
+test('an old round reads back as a why and a recommendation, in the log and in the host’s copy', async () => {
+  const runtime = effectReact()
+  const client = loadClient(runtime.React)
+  // The shape stored before the split: one `recommendation` sentence on the variant
+  // it argued for, and no `why` or boolean anywhere.
+  const oldArgs = {
+    decision: 'Which row?',
+    variants: [
+      { id: 'a', label: 'A', path: 'docs/a.html', recommendation: 'Smaller.', cost: ['B is lost.'] },
+      { id: 'b', label: 'B', path: 'docs/b.html', cost: [] },
+    ],
+  }
+
+  const folded = foldDecision(client.__test.decisionNode, [
+    toolCallEvent('clarity_round', 'call-1', oldArgs),
+    toolResultEvent('call-1', decidedPayload({ selected: 'a', comments: [] })),
+  ])
+  assert.deepEqual(
+    plain(folded.node.data.variants),
+    [
+      { id: 'a', label: 'A', path: 'docs/a.html', note: '', why: 'Smaller.', recommended: true, cost: ['B is lost.'], real: [], mocked: [], omitted: [] },
+      { id: 'b', label: 'B', path: 'docs/b.html', note: '', why: '', recommended: false, cost: [], real: [], mocked: [], omitted: [] },
+    ],
+    'the old sentence becomes that variant’s why and its recommendation; the other is not invented as one',
+  )
+
+  const fromHost = client.__test.recordFromHost({
+    id: 'clarity-old',
+    kind: 'decision',
+    sessionId: 's',
+    decision: 'Which row?',
+    context: '',
+    createdAt: 5,
+    status: 'accepted',
+    variants: [
+      { id: 'a', label: 'A', source: 'docs/a.html', recommendation: 'Smaller.', cost: ['B is lost.'], real: [], mocked: [], omitted: [], note: '' },
+      { id: 'b', label: 'B', source: 'docs/b.html', cost: [], real: [], mocked: [], omitted: [], note: '' },
+    ],
+    result: { status: 'decided', roundId: 'clarity-old', verdict: 'accept', selected: 'a', comments: [], note: '' },
+  })
+  assert.deepEqual(
+    plain(fromHost.variants),
+    plain(folded.node.data.variants),
+    'the log and the host’s stand-in read as the same shape',
+  )
+
+  const text = textOf(await runtime.render(client.__test.RecordView, { record: fromHost }))
+  assert.ok(text.includes('Smaller.'), 'the old sentence renders as the why')
+  assert.equal((text.match(/Recommended/g) || []).length, 1, 'and exactly one card carries the mark')
+
+  // A record folded by the old bundle and only then read by the new one: its
+  // variants were never reshaped by `adviceOf`, and the card must still render.
+  const preFolded = {
+    ...fromHost,
+    variants: [
+      { id: 'a', label: 'A', path: 'docs/a.html', recommendation: 'Smaller.', cost: ['B is lost.'], real: [], mocked: [], omitted: [], note: '' },
+      { id: 'b', label: 'B', path: 'docs/b.html', cost: [], real: [], mocked: [], omitted: [], note: '' },
+    ],
+  }
+  const preFoldedText = textOf(await runtime.render(client.__test.RecordView, { record: preFolded }))
+  assert.ok(preFoldedText.includes('Smaller.'), 'a raw old record still shows the why')
+  assert.equal((preFoldedText.match(/Recommended/g) || []).length, 1, 'and still marks exactly one card')
 })
 
 test('the history is the fold read back: our nodes only, oldest first, and the same array for the same snapshot', () => {
@@ -1668,6 +1974,119 @@ test('the history is the fold read back: our nodes only, oldest first, and the s
   assert.deepEqual(plain(client.__test.recordsFromChat({})), [], 'a snapshot without a node store is an empty history')
 })
 
+/**
+ * One session of the history route's answer.
+ *
+ * The route walks the conversation and its subagent descendants, root first, and
+ * hands over each session's clarity events only — no job events, no notices.
+ */
+function historySession(sessionId, events, origin) {
+  const kind = origin || 'root'
+  return {
+    sessionId,
+    origin: kind,
+    parentSession: kind === 'subagent' ? 'root' : null,
+    delegationDepth: kind === 'subagent' ? 1 : 0,
+    events,
+  }
+}
+
+/** A blocking round's two events: opened at `openedAt`, answered at `at`. */
+function roundEvents(callId, roundId, openedAt, at, args) {
+  const call = toolCallEvent('clarity_round', callId, args || DECIDED_ARGS, openedAt)
+  const result = toolResultEvent(callId, decidedPayload({ roundId }), { seq: 12 })
+  if (at !== undefined) result.time = at
+  return [call, result]
+}
+
+test('the history route is read document-relative, and a miss is an empty history', async () => {
+  const seen = []
+  const client = loadClient(undefined, async (url, init) => {
+    seen.push({ url, init })
+    return { ok: true, json: async () => ({ sessions: [{ sessionId: 's', origin: 'root', events: [] }] }) }
+  })
+  assert.equal(client.__test.HISTORY_ROUTE, 'api/clarity.history', 'no leading slash: the tab is served under the GUI root')
+  const sessions = await client.__test.historyOf('s', undefined)
+  assert.equal(seen.length, 1, 'one request, same origin')
+  assert.ok(seen[0].url.startsWith('api/clarity.history?sessionId='), seen[0].url)
+  assert.equal(seen[0].url, 'api/clarity.history?sessionId=s')
+  assert.equal(seen[0].init.headers.accept, 'application/json')
+  assert.equal(sessions.length, 1, 'the sessions are handed through untouched')
+
+  const gone = loadClient(undefined, async () => ({ ok: false, status: 404, json: async () => ({}) }))
+  assert.deepEqual(plain(await gone.__test.historyOf('s')), [], 'a conversation the host never had is empty, not an error')
+
+  const garbage = loadClient(undefined, async () => ({ ok: true, json: async () => { throw new Error('not json') } }))
+  assert.deepEqual(plain(await garbage.__test.historyOf('s')), [], 'a body that is not JSON costs the history, not the panel')
+
+  const broken = loadClient(undefined, async () => ({ ok: false, status: 500, json: async () => ({}) }))
+  await assert.rejects(() => broken.__test.historyOf('s'), 'anything but a 404 is the caller’s to answer')
+})
+
+test('the host’s history folds into the records the tab reads back', () => {
+  const client = loadClient()
+
+  // A blocking round: the result itself carries the verdict.
+  const blocking = client.__test.historyFold([historySession('s', roundEvents('call-1', 'clarity-blocking', 1, 2))])
+  assert.equal(blocking.length, 1)
+  assert.equal(blocking[0].roundId, 'clarity-blocking')
+  assert.equal(blocking[0].verdict, 'accept')
+  assert.equal(blocking[0].sessionId, 's')
+  assert.equal(blocking[0].sessionOrigin, 'root')
+  assert.equal(blocking[0].fromSubagent, false)
+
+  // A non-blocking round: the pending result draws nothing, and the final the
+  // host wrote back — under the same call id — is what settles it.
+  const background = client.__test.historyFold([
+    historySession('s', [
+      toolCallEvent('clarity_round', 'call-2', DECIDED_ARGS, 3),
+      toolResultEvent('call-2', { status: 'pending', roundId: 'clarity-bg', jobId: 'job-1', recommendation: 'a' }, { seq: 11 }),
+      toolResultEvent('call-2', decidedPayload({ roundId: 'clarity-bg' }), { seq: 14 }),
+    ]),
+  ])
+  assert.equal(background.length, 1, 'the pending result is not a record; the synthesized final is')
+  assert.equal(background[0].roundId, 'clarity-bg')
+  assert.equal(background[0].verdict, 'accept')
+
+  // Nothing settled, nothing drawn — the fold's own selection rule, reused.
+  const waiting = client.__test.historyFold([
+    historySession('s', [
+      toolCallEvent('clarity_round', 'call-3', DECIDED_ARGS, 5),
+      toolResultEvent('call-3', { status: 'pending', roundId: 'clarity-wait', jobId: 'job-2' }),
+    ]),
+  ])
+  assert.deepEqual(plain(waiting), [], 'a pending round is not history')
+  const cancelled = client.__test.historyFold([
+    historySession('s', [
+      toolCallEvent('clarity_round', 'call-4', DECIDED_ARGS, 6),
+      toolResultEvent('call-4', { status: 'cancelled', roundId: 'clarity-gone', reason: 'the user cancelled the round' }),
+    ]),
+  ])
+  assert.deepEqual(plain(cancelled), [], 'and neither is a cancelled one')
+  assert.deepEqual(plain(client.__test.historyFold([{ sessionId: 's' }, { sessionId: 3, events: [] }, null])), [], 'a malformed session costs its own events, nothing else')
+})
+
+test('one session with several rounds folds them all, in the order they opened', () => {
+  const client = loadClient()
+  const records = client.__test.historyFold([
+    historySession('s', [...roundEvents('call-1', 'r-late', 30, 40), ...roundEvents('call-2', 'r-early', 10, 20)]),
+  ])
+  assert.deepEqual(plain(records.map((record) => record.roundId)), ['r-early', 'r-late'], 'oldest opened first')
+})
+
+test('a record from a subagent’s session travels with where it came from', () => {
+  const client = loadClient()
+  const records = client.__test.historyFold([
+    historySession('root', roundEvents('call-1', 'r-root', 1, 2)),
+    historySession('child', roundEvents('call-2', 'r-child', 3, 4), 'subagent'),
+  ])
+  assert.deepEqual(
+    plain(records.map((record) => [record.roundId, record.sessionId, record.fromSubagent])),
+    [['r-root', 'root', false], ['r-child', 'child', true]],
+    'root first, as the route sends them, and the child says so',
+  )
+})
+
 test('a round the host just settled is shaped as the fold would have shaped it', () => {
   const client = loadClient()
   const round = {
@@ -1684,7 +2103,8 @@ test('a round the host just settled is shaped as the fold would have shaped it',
         label: 'A',
         source: 'docs/rounds/0001/a.html',
         html: '<h1>A</h1>',
-        recommendation: 'Smaller.',
+        why: 'Smaller.',
+        recommended: true,
         cost: ['B is lost.'],
         real: [],
         mocked: [],
@@ -1704,18 +2124,20 @@ test('a round the host just settled is shaped as the fold would have shaped it',
   const record = client.__test.recordFromHost(round)
   assert.deepEqual(
     plain(Object.keys(record).sort()),
-    ['comments', 'context', 'decision', 'kind', 'note', 'roundId', 'selected', 'time', 'variantLabel', 'variants', 'verdict'],
+    ['comments', 'context', 'decision', 'kind', 'note', 'openedAt', 'roundId', 'selected', 'time', 'variantLabel', 'variants', 'verdict'],
     'the same keys the fold emits, so one view reads both',
   )
   assert.equal(record.roundId, 'r1')
   assert.equal(record.verdict, 'accept')
   assert.equal(record.selected, 'a')
   assert.equal(record.time, 5)
+  assert.equal(record.openedAt, 5, 'a host copy is placed by when the round opened, as the fold places it')
   assert.equal(record.decision, 'Which?')
   assert.equal(record.context, 'Why now.')
   assert.equal(record.variantLabel, 'A')
   assert.equal(record.variants[0].path, 'docs/rounds/0001/a.html', 'the path comes from `source`, where the host keeps it')
-  assert.equal(record.variants[0].recommendation, 'Smaller.')
+  assert.equal(record.variants[0].why, 'Smaller.')
+  assert.equal(record.variants[0].recommended, true, 'the host copy keeps the flag the fold reads')
   assert.equal(record.variants[0].html, undefined, 'the artifact is not carried into a record')
   assert.equal(record.comments[0].variantId, 'a')
   assert.equal(record.note, 'Ship it.')
@@ -1745,19 +2167,25 @@ test('a round the host just settled is shaped as the fold would have shaped it',
   assert.equal(cancelled.verdict, '', 'a cancelled round words no verdict')
 })
 
-test('the log wins a duplicate, so the host’s stand-in retires itself', () => {
+test('the log wins over the host’s history, and the history over a stand-in', () => {
   const client = loadClient()
   const log = [{ roundId: 'a', time: 1, decision: 'from the log' }, { roundId: 'c', time: 3 }]
+  const history = [{ roundId: 'a', time: 1, decision: 'from the history' }, { roundId: 'b', time: 2, decision: 'from the history' }]
   const standIns = new Map([
     ['b', { id: 'b', kind: 'test', createdAt: 2, candidate: 'abc', result: { verdict: 'pass' } }],
     ['a', { id: 'a', kind: 'decision', createdAt: 1, decision: 'stale copy', result: { verdict: 'accept' } }],
+    ['d', { id: 'd', kind: 'decision', createdAt: 4, decision: 'only the host has this', result: { verdict: 'accept' } }],
   ])
-  const merged = client.__test.mergeRecords(log, standIns)
+  const merged = client.__test.mergeRecords(log, history, standIns)
   assert.deepEqual(
     plain(merged.map((record) => record.roundId)),
-    ['a', 'b', 'c'],
+    ['a', 'b', 'c', 'd'],
+    'one record per round, in the order they opened',
   )
-  assert.equal(merged[0].decision, 'from the log', 'the log record, never the stand-in')
+  assert.equal(merged[0].decision, 'from the log', 'the log record, never the history or the stand-in')
+  assert.equal(merged[1].decision, 'from the history', 'the history retires the stand-in')
+  assert.equal(merged[3].decision, 'only the host has this', 'a round only the host still holds is not lost')
+  assert.equal(merged.filter((record) => record.roundId === 'a').length, 1, 'a duplicate is one row')
 })
 
 test('the open round on screen is the one the cursor names, else the newest of this conversation', () => {
@@ -1775,6 +2203,52 @@ test('the open round on screen is the one the cursor names, else the newest of t
   assert.equal(client.__test.pickOpen(undefined, 's', undefined), null)
 })
 
+test('a subagent round belongs to its ancestors as well as to the subagent', () => {
+  const client = loadClient()
+  const child = {
+    id: 'r-child',
+    kind: 'decision',
+    sessionId: 'child',
+    session: { id: 'child', parentSession: 'root', origin: 'subagent', delegationDepth: 1, lineage: ['root'] },
+    decision: 'From the child?',
+    status: 'open',
+    createdAt: 1,
+    variants: [],
+  }
+  const unrelated = {
+    ...child,
+    id: 'r-other',
+    sessionId: 'other',
+    session: { id: 'other', parentSession: null, origin: 'root', delegationDepth: 0, lineage: [] },
+    createdAt: 9,
+  }
+  assert.equal(client.__test.pickOpen([child], 'root', undefined).id, 'r-child', 'the root tab sees it')
+  assert.equal(client.__test.pickOpen([child], 'child', undefined).id, 'r-child', 'and so does the subagent')
+  assert.equal(client.__test.pickOpen([child], 'other', undefined), null, 'an unrelated conversation does not')
+  assert.equal(
+    client.__test.pickOpen([unrelated, child], 'root', undefined).id,
+    'r-child',
+    'an unrelated round is not picked just because it is newer',
+  )
+
+  assert.deepEqual(
+    plain(client.__test.entriesOf([], [child], 'root').map((item) => item.roundId)),
+    ['r-child'],
+    'the root conversation’s strip carries the subagent round',
+  )
+  assert.deepEqual(plain(client.__test.entriesOf([], [child], 'other')), [], 'and an unrelated strip does not')
+})
+
+/** Let every pending microtask settle, the way a browser would before the next paint. */
+async function flushMicrotasks() {
+  for (let i = 0; i < 20; i += 1) await Promise.resolve()
+}
+
+/** Wait a real moment, for a debounce that the panel owns. */
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
 /** A RoundPanel client whose fetch is recorded, with a history source and a cursor. */
 async function renderPanel(history, cursor, fetchFor) {
   const seen = []
@@ -1783,6 +2257,9 @@ async function renderPanel(history, cursor, fetchFor) {
     runtime.React,
     async (url) => {
       seen.push(url)
+      // The panel reads the host's history beside every other request; an empty
+      // answer keeps a test that is not about it exactly where it was.
+      if (url.startsWith('api/clarity.history')) return { ok: true, json: async () => ({ sessions: [] }) }
       return fetchFor(url)
     },
   )
@@ -1864,7 +2341,7 @@ test('a round the log has not landed yet is read from the host once, and a 404 f
     context: '',
     createdAt: 9,
     status: 'revise',
-    variants: [{ id: 'a', label: 'A', source: 'docs/a.html', recommendation: '', cost: [], real: [], mocked: [], omitted: [], note: '' }],
+    variants: [{ id: 'a', label: 'A', source: 'docs/a.html', why: 'The smaller one.', recommended: true, cost: [], real: [], mocked: [], omitted: [], note: '' }],
     result: {
       status: 'decided',
       roundId: 'clarity-just',
@@ -1904,8 +2381,8 @@ test('deciding in the tab turns the round into its record at once, from the roun
     decision: 'Which row?',
     context: '',
     variants: [
-      { id: 'a', label: 'A', html: '<h1>A</h1>', source: 'docs/a.html', recommendation: 'Smaller.', cost: ['B is lost.'], real: [], mocked: [], omitted: [], note: '' },
-      { id: 'b', label: 'B — with reasons', html: '<h1>B</h1>', source: 'docs/b.html', recommendation: '', cost: [], real: [], mocked: [], omitted: [], note: '' },
+      { id: 'a', label: 'A', html: '<h1>A</h1>', source: 'docs/a.html', why: 'Smaller.', recommended: true, cost: ['B is lost.'], real: [], mocked: [], omitted: [], note: '' },
+      { id: 'b', label: 'B — with reasons', html: '<h1>B</h1>', source: 'docs/b.html', why: 'It puts the reasons in view.', recommended: false, cost: [], real: [], mocked: [], omitted: [], note: '' },
     ],
     status: 'open',
     createdAt: 7,
@@ -1930,7 +2407,9 @@ test('a change in the log re-reads the snapshot, never the network', async () =>
   const client = loadClient()
   const history = historyOf(chatOf([]))
   const first = await renderPanel(history, undefined, emptyFetch)
-  assert.equal(first.seen.length, 1)
+  // One read of the open rounds, one read of the history: the panel's data path
+  // runs once per mount, not once per render.
+  assert.equal(first.seen.length, 2, first.seen.join(' '))
 
   // The chat publishes (the `tool/result` landed); nothing is waiting, so the
   // record appears from the snapshot alone.
@@ -1939,7 +2418,7 @@ test('a change in the log re-reads the snapshot, never the network', async () =>
   history.emit()
   const after = await first.runtime.render(first.client.__test.RoundPanel, first.props)
   assert.ok(textOf(after).includes('Which row?'), 'the landed record is on screen')
-  assert.equal(first.seen.length, 1, 'a chat change never reaches the host')
+  assert.equal(first.seen.length, 2, 'a chat change never reaches the host')
 })
 
 test('a record carries the advice as given and the path of each artifact, and no artifact', async () => {
@@ -1949,7 +2428,9 @@ test('a record carries the advice as given and the path of each artifact, and no
   const tree = await runtime.render(client.__test.RecordView, { record: data })
   const text = textOf(tree)
   assert.ok(text.includes('Two shapes, one seat.'), 'the context')
-  assert.ok(text.includes('Smaller.'), 'the recommendation, as it was given')
+  assert.ok(text.includes('Smaller.'), 'each variant’s why, as it was given')
+  assert.ok(text.includes('It puts the reasons in view.'), 'the variant that was not recommended shows its own why too')
+  assert.equal((text.match(/Recommended/g) || []).length, 1, 'and only the recommended variant carries the mark')
   assert.ok(text.includes('B is lost.'), 'and its cost')
   assert.ok(text.includes('The bar'), 'what was real')
   assert.ok(text.includes('docs/rounds/0001/a.html'), 'the file is the record, so its path is named')
@@ -2138,13 +2619,204 @@ test('the downloaded report is one self-contained document, and escapes what it 
   assert.ok(html.includes('session-1') && html.includes('2026-11-24 20:31'), 'it says which conversation and when')
 })
 
+test('both exports mark a partial round, and neither marks a complete one', () => {
+  const client = loadClient()
+  const partial = foldDecision(client.__test.decisionNode, [
+    toolCallEvent('clarity_round', 'call-1', DECIDED_ARGS),
+    toolResultEvent('call-1', { status: 'decided', roundId: 'clarity-partial', verdict: 'accept', partial: true }),
+  ]).node.data
+  const full = foldedRecord(client, 'call-2', 'clarity-full').data
+
+  const partialItems = client.__test.entriesOf([partial], [], 's')
+  const markdown = client.__test.markdownOf(partialItems)
+  assert.ok(markdown.includes('Partial record: the background result was not collected'), markdown)
+  const html = client.__test.reportHtmlOf(partialItems, 's', 'now')
+  assert.ok(html.includes('Partial record: the background result was not collected'), html)
+
+  const fullItems = client.__test.entriesOf([full], [], 's')
+  assert.ok(!client.__test.markdownOf(fullItems).includes('Partial record'), 'a complete markdown export says nothing')
+  assert.ok(!client.__test.reportHtmlOf(fullItems, 's', 'now').includes('Partial record'), 'and so does the report')
+})
+
 /** Render the tab with props the caller controls, and a fetch that answers with `rounds`. */
-async function renderTab(props, rounds) {
+async function renderTab(props, rounds, sessions) {
   const runtime = effectReact()
-  const client = loadClient(runtime.React, async () => ({ ok: true, json: async () => ({ rounds: rounds || [] }) }))
+  const client = loadClient(runtime.React, async (url) =>
+    url.startsWith('api/clarity.history')
+      ? { ok: true, json: async () => ({ sessions: sessions || [] }) }
+      : { ok: true, json: async () => ({ rounds: rounds || [] }) },
+  )
   const tree = await runtime.render(client.__test.RoundPanel, props)
   return { client, runtime, props, tree }
 }
+
+test('after a restart the tab folds its whole history from the host, strip and all', async () => {
+  // The chat snapshot is empty — a restart, a refresh, a chat window that never
+  // loaded this conversation — and nothing is open. The history route is the
+  // only source left, and it carries the subagent's rounds too.
+  const client = loadClient()
+  const sessions = [
+    historySession('s', roundEvents('call-root', 'clarity-root', 1, 2)),
+    historySession('child', roundEvents('call-child', 'clarity-child', 3, 4), 'subagent'),
+  ]
+  const props = { sessionId: 's', history: historyOf(chatOf([])), navigate() {}, useTabInfo: () => ({ tab: { navigation: { params: {} } } }) }
+  const { tree, client: panel } = await renderTab(props, [], sessions)
+
+  const view = findNode(tree, (node) => node.type === panel.__test.RecordView)
+  assert.ok(view, 'a record is on screen from the history alone')
+  assert.equal(view.props.record.roundId, 'clarity-child', 'the newest opened round')
+  const strip = findNode(tree, (node) => node.type === panel.__test.Strip)
+  assert.ok(strip, 'and the strip is drawn from the same fold')
+  assert.deepEqual(
+    plain(strip.props.items.map((item) => item.roundId)),
+    ['clarity-child', 'clarity-root'],
+    'both rounds, newest opened first',
+  )
+  const text = textOf(tree)
+  assert.ok(text.includes('Which row?'), 'the question')
+  assert.ok(text.includes('Accepted'), 'and its verdict')
+  assert.ok(text.includes('From a subagent'), 'the child’s record says where it came from')
+})
+
+/** A mounted panel plus the live SSE feed, from one client so both share `historyFeed`. */
+async function renderLivePanel(sessions = []) {
+  const seen = []
+  const runtime = effectReact()
+  const client = loadClient(runtime.React, async (url) => {
+    seen.push(url)
+    if (url.startsWith('api/clarity.history')) return { ok: true, json: async () => ({ sessions }) }
+    return { ok: true, json: async () => ({ rounds: [] }) }
+  })
+  const { ctx } = makeCtx()
+  client.apply(ctx)
+  const props = {
+    sessionId: 's',
+    history: historyOf(chatOf([])),
+    navigate() {},
+    useTabInfo: () => ({ tab: { navigation: { params: {} } } }),
+  }
+  await runtime.render(client.__test.RoundPanel, props)
+  return { client, runtime, props, seen, source: FakeEventSource.last }
+}
+
+/** How many times the history route was read. */
+function historyReads(seen) {
+  return seen.filter((url) => url.startsWith('api/clarity.history')).length
+}
+
+test('the first screen reads the history at once, not on the first feed event', async () => {
+  const { seen } = await renderLivePanel()
+  assert.equal(historyReads(seen), 1, 'mount reads once, before any SSE event')
+  assert.equal(seen.filter((url) => url.startsWith('api/clarity.history'))[0], 'api/clarity.history?sessionId=s')
+})
+
+test('a round opening does not re-read the history; a settlement does, once per quiet window', async () => {
+  const { seen, source } = await renderLivePanel()
+  assert.equal(historyReads(seen), 1)
+
+  source.emit('round', { id: 'r1', sessionId: 's', decision: 'New?' })
+  await sleep(320)
+  assert.equal(historyReads(seen), 1, 'a round opening writes nothing to the log, so nothing is read')
+
+  // A burst: three settlements inside one 250ms window cost one read.
+  source.emit('decided', { roundId: 'r1' })
+  source.emit('tested', { roundId: 'r2' })
+  source.emit('decided', { roundId: 'r3' })
+  assert.equal(historyReads(seen), 1, 'nothing is read synchronously on the event')
+  await sleep(320)
+  assert.equal(historyReads(seen), 2, 'the burst is one trailing read')
+})
+
+test('one history read is in flight at a time, and the newest answer is the one on screen', async () => {
+  const runtime = effectReact()
+  const calls = []
+  const client = loadClient(runtime.React, (url) => {
+    if (!url.startsWith('api/clarity.history')) return Promise.resolve({ ok: true, json: async () => ({ rounds: [] }) })
+    return new Promise((resolve) => {
+      calls.push({ settle: (sessions) => resolve({ ok: true, json: async () => ({ sessions }) }) })
+    })
+  })
+  const { ctx } = makeCtx()
+  client.apply(ctx)
+  const props = {
+    sessionId: 's',
+    history: historyOf(chatOf([])),
+    navigate() {},
+    useTabInfo: () => ({ tab: { navigation: { params: {} } } }),
+  }
+  await runtime.render(client.__test.RoundPanel, props)
+  assert.equal(calls.length, 1, 'the first screen asked once')
+
+  // Two settlements land while that read is still in flight.
+  const source = FakeEventSource.last
+  source.emit('decided', { roundId: 'r1' })
+  source.emit('tested', { roundId: 'r2' })
+  await sleep(320)
+  assert.equal(calls.length, 1, 'a trigger during a read does not start a second one')
+
+  calls[0].settle([historySession('s', roundEvents('call-old', 'r-old', 1, 2))])
+  await flushMicrotasks()
+  assert.equal(calls.length, 2, 'the trigger remembered during the read runs once it lands')
+
+  calls[1].settle([historySession('s', roundEvents('call-new', 'r-new', 5, 6))])
+  await flushMicrotasks()
+  const tree = await runtime.render(client.__test.RoundPanel, props)
+  const view = findNode(tree, (node) => node.type === client.__test.RecordView)
+  assert.equal(view.props.record.roundId, 'r-new', 'the newest answer is on screen')
+  assert.equal(calls.length, 2, 'and nothing fetched a third time')
+})
+
+test('an empty tab waits for the history read before saying nothing is open', async () => {
+  const runtime = effectReact()
+  let settleHistory = null
+  const client = loadClient(runtime.React, (url) => {
+    if (!url.startsWith('api/clarity.history')) return Promise.resolve({ ok: true, json: async () => ({ rounds: [] }) })
+    return new Promise((resolve) => {
+      settleHistory = (sessions) => resolve({ ok: true, json: async () => ({ sessions }) })
+    })
+  })
+  const props = {
+    sessionId: 's',
+    history: historyOf(chatOf([])),
+    navigate() {},
+    useTabInfo: () => ({ tab: { navigation: { params: {} } } }),
+  }
+
+  const pending = await runtime.render(client.__test.RoundPanel, props)
+  assert.ok(textOf(pending).includes('Reading round…'), 'a read in flight reads as reading, not as empty')
+  assert.ok(!textOf(pending).includes('No round is open'), 'and it does not claim the log has nothing yet')
+
+  settleHistory([])
+  await flushMicrotasks()
+  const settled = await runtime.render(client.__test.RoundPanel, props)
+  assert.ok(textOf(settled).includes('No round is open'), 'an answered, empty history is the empty state')
+  assert.ok(!textOf(settled).includes('Reading round…'))
+})
+
+test('a strip’s numbering rests on when a round opened, not on when it settled', () => {
+  // Reviewer #1's half of the renumbering: a subagent round opened at t1 and
+  // settled at t3 used to sort after a root round opened and settled at t2, so
+  // settling shifted `#N` on every strip above it.
+  const client = loadClient()
+  const sub = foldDecision(client.__test.decisionNode, roundEvents('call-sub', 'r-sub', 1, 3)).node
+  const root = foldDecision(client.__test.decisionNode, roundEvents('call-root', 'r-root', 2, 2)).node
+
+  assert.equal(sub.data.openedAt, 1, 'the fold keeps the time the call happened')
+  assert.equal(sub.data.time, 3, 'and the time it was answered, which the record stamps')
+  assert.equal(root.data.openedAt, 2)
+
+  const items = client.__test.entriesOf([sub.data, root.data], [], 's')
+  assert.deepEqual(
+    plain(items.map((item) => [item.number, item.roundId, item.time])),
+    [[1, 'r-sub', 1], [2, 'r-root', 2]],
+    'the subagent round opened first, so it is #1 even though the root round settled before it',
+  )
+
+  // A host copy is placed by the same rule, so a record does not move seats when
+  // the log lands and replaces it.
+  const host = client.__test.recordFromHost({ id: 'r-sub', kind: 'decision', createdAt: 1, decision: 'From the child?', variants: [], result: { verdict: 'accept' } })
+  assert.equal(client.__test.entriesOf([host], [], 's')[0].number, 1)
+})
 
 test('the tab draws a numbered strip with the overview pinned at its right end', async () => {
   const client = loadClient()
@@ -2219,6 +2891,30 @@ test('the overview lists every round with its verdict, comments and note, and go
   assert.ok(findNode(back, (node) => node.type === panel.__test.DecisionView), 'back is the round itself')
 })
 
+test('the overview marks a partial round beside its verdict', async () => {
+  const runtime = effectReact()
+  const client = loadClient(runtime.React)
+  const partial = foldDecision(client.__test.decisionNode, [
+    toolCallEvent('clarity_round', 'call-1', DECIDED_ARGS),
+    toolResultEvent('call-1', { status: 'decided', roundId: 'clarity-partial', verdict: 'accept', partial: true }),
+  ]).node.data
+  const full = foldedRecord(client, 'call-2', 'clarity-full').data
+
+  const partialView = await runtime.render(client.__test.Overview, {
+    items: client.__test.entriesOf([partial], [], 's'),
+    sessionId: 's',
+    onBack() {},
+  })
+  assert.ok(textOf(partialView).includes('partial'), 'the meta line says the record is incomplete')
+
+  const fullView = await runtime.render(client.__test.Overview, {
+    items: client.__test.entriesOf([full], [], 's'),
+    sessionId: 's',
+    onBack() {},
+  })
+  assert.ok(!textOf(fullView).includes('partial'), 'a complete round is not marked')
+})
+
 test('an overview with nothing decided says so instead of drawing an empty list', async () => {
   const client = loadClient()
   const history = historyOf(chatOf([]))
@@ -2240,7 +2936,7 @@ test('cancelling a round leaves no record behind, so the strip does not renumber
     sessionId: 's',
     decision: 'Which row?',
     context: '',
-    variants: [{ id: 'a', label: 'A', html: '<h1>A</h1>', source: 'docs/a.html', recommendation: 'Because.', cost: [], real: [], mocked: [], omitted: [], note: '' }],
+    variants: [{ id: 'a', label: 'A', html: '<h1>A</h1>', source: 'docs/a.html', why: 'Because.', recommended: true, cost: [], real: [], mocked: [], omitted: [], note: '' }],
     status: 'open',
     createdAt: 7,
   }

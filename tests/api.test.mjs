@@ -72,7 +72,7 @@ test('health, round read, and decision write go through the routes', async () =>
     decision: 'A or B?',
     context: '',
     variants: [
-      { id: 'a', label: 'A', html: '<h1>A</h1>', recommendation: 'It is the smaller change.', cost: ['B is lost.'] },
+      { id: 'a', label: 'A', html: '<h1>A</h1>', why: 'It is the smaller change.', recommended: true, cost: ['B is lost.'] },
     ],
     status: 'open',
     createdAt: Date.now(),
@@ -112,7 +112,7 @@ test('anchored comments pass validation and malformed anchors are refused', asyn
     decision: 'A or B?',
     context: '',
     variants: [
-      { id: 'a', label: 'A', html: '<h1>A</h1>', recommendation: 'It is the smaller change.', cost: ['B is lost.'] },
+      { id: 'a', label: 'A', html: '<h1>A</h1>', why: 'It is the smaller change.', recommended: true, cost: ['B is lost.'] },
     ],
     status: 'open',
     createdAt: Date.now(),
@@ -198,7 +198,7 @@ test('the open-round list serves exactly what the browser must recover', async (
     decision: 'A or B?',
     context: '',
     variants: [
-      { id: 'a', label: 'A', html: '<h1>A</h1>', recommendation: 'It is the smaller change.', cost: ['B is lost.'] },
+      { id: 'a', label: 'A', html: '<h1>A</h1>', why: 'It is the smaller change.', recommended: true, cost: ['B is lost.'] },
     ],
     status: 'open',
   }
@@ -220,6 +220,97 @@ test('the open-round list serves exactly what the browser must recover', async (
   const all = fakeResponse()
   await handler(fakeRequest('GET', '/clarity/api/rounds'), all)
   assert.deepEqual(json(all).rounds.map((round) => round.id), ['s2-a', 's1-b'])
+})
+
+test('a subagent round is served to its ancestors, and to no one else', async () => {
+  const store = new RoundStore()
+  const base = {
+    kind: 'decision',
+    decision: 'A or B?',
+    context: '',
+    variants: [
+      { id: 'a', label: 'A', html: '<h1>A</h1>', why: 'It is the smaller change.', recommended: true, cost: ['B is lost.'] },
+    ],
+    status: 'open',
+  }
+  store.open({
+    ...base,
+    id: 'child-a',
+    sessionId: 'child',
+    session: { id: 'child', parentSession: 'parent', origin: 'subagent', delegationDepth: 2, lineage: ['root', 'parent'] },
+    createdAt: 1,
+  })
+  store.open({
+    ...base,
+    id: 'root-a',
+    sessionId: 'root',
+    session: { id: 'root', parentSession: null, origin: 'root', delegationDepth: 0, lineage: [] },
+    createdAt: 2,
+  })
+  store.open({
+    ...base,
+    id: 'parent-a',
+    sessionId: 'parent',
+    session: { id: 'parent', parentSession: 'root', origin: 'subagent', delegationDepth: 1, lineage: ['root'] },
+    createdAt: 3,
+  })
+  const handler = mount(store)
+
+  const root = fakeResponse()
+  await handler(fakeRequest('GET', '/clarity/api/rounds?sessionId=root'), root)
+  assert.deepEqual(
+    json(root).rounds.map((round) => round.id),
+    ['child-a', 'root-a', 'parent-a'],
+    'the root conversation sees its own rounds and every descendant’s',
+  )
+
+  const parent = fakeResponse()
+  await handler(fakeRequest('GET', '/clarity/api/rounds?sessionId=parent'), parent)
+  assert.deepEqual(
+    json(parent).rounds.map((round) => round.id),
+    ['child-a', 'parent-a'],
+    'a parent sees itself and its children, never its own parent',
+  )
+
+  const child = fakeResponse()
+  await handler(fakeRequest('GET', '/clarity/api/rounds?sessionId=child'), child)
+  assert.deepEqual(json(child).rounds.map((round) => round.id), ['child-a'], 'a subagent sees only its own')
+
+  const stranger = fakeResponse()
+  await handler(fakeRequest('GET', '/clarity/api/rounds?sessionId=stranger'), stranger)
+  assert.deepEqual(json(stranger).rounds, [], 'an unrelated conversation sees none of it')
+
+  const all = fakeResponse()
+  await handler(fakeRequest('GET', '/clarity/api/rounds'), all)
+  assert.deepEqual(json(all).rounds.map((round) => round.id), ['child-a', 'root-a', 'parent-a'])
+})
+
+test('a subagent round is answered by its id, once, with no session check', async () => {
+  const store = new RoundStore()
+  store.open({
+    id: 'child-d',
+    kind: 'decision',
+    sessionId: 'child',
+    session: { id: 'child', parentSession: 'root', origin: 'subagent', delegationDepth: 1, lineage: ['root'] },
+    decision: 'A or B?',
+    context: '',
+    variants: [{ id: 'a', label: 'A', html: '<h1>A</h1>', why: 'It is the smaller change.', recommended: true, cost: [] }],
+    status: 'open',
+    createdAt: 1,
+  })
+  const handler = mount(store)
+  const body = JSON.stringify({ roundId: 'child-d', verdict: 'accept', selected: 'a', comments: [], note: '' })
+
+  const first = fakeResponse()
+  await handler(fakeRequest('POST', '/clarity/api/decide', body), first)
+  assert.equal(first.status, 200, 'the round id is the only address the route needs')
+  assert.equal(json(first).result.status, 'decided')
+  assert.equal(json(first).result.selected, 'a')
+
+  const second = fakeResponse()
+  await handler(fakeRequest('POST', '/clarity/api/decide', body), second)
+  assert.equal(second.status, 409, 'a settled round cannot be answered twice')
+  assert.equal(json(second).error.code, 'round-closed')
 })
 
 test('screenshots are written under the project and returned as paths', async () => {

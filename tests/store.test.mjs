@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { decisionTool, RoundStore, testTool } from '../index.js'
+import { belongsTo, decisionTool, RoundStore, testTool } from '../index.js'
 
 /** The directory holding this test's artifact fixtures. */
 const HERE = fileURLToPath(new URL('./', import.meta.url))
@@ -30,10 +30,17 @@ function decisionArgs() {
         id: 'a',
         label: 'Verb-first',
         path: 'fixtures/verb-first.html',
-        recommendation: 'It is the smaller change.',
+        why: 'It is the smaller change.',
+        recommended: true,
         cost: ['The outcome-first framing is lost.'],
       },
-      { id: 'b', label: 'Outcome-first', path: 'fixtures/outcome-first.html' },
+      {
+        id: 'b',
+        label: 'Outcome-first',
+        path: 'fixtures/outcome-first.html',
+        why: 'It puts the outcome first.',
+        recommended: false,
+      },
     ],
   }
 }
@@ -57,6 +64,10 @@ test('a decision round resolves with the selected variant and comments', async (
   const round = await firstRound(store)
   assert.equal(round.kind, 'decision')
   assert.equal(round.sessionId, 'session-1')
+  assert.equal(round.variants[0].why, 'It is the smaller change.', 'the round stores each variant why')
+  assert.equal(round.variants[0].recommended, true)
+  assert.equal(round.variants[1].recommended, false)
+  assert.equal('recommendation' in round.variants[0], false, 'the retired string is gone from the record')
 
   store.decide(round.id, {
     verdict: 'accept',
@@ -122,20 +133,47 @@ test('a decision result keeps element, text, and line anchors', async () => {
   assert.equal(result.comments[2].anchor.start, 12)
 })
 
-test('exactly one variant carries the recommendation', async () => {
+test('exactly one variant sets recommended:true', async () => {
   const store = new RoundStore()
   const none = decisionArgs()
-  none.variants = none.variants.map(({ recommendation, ...rest }) => rest)
+  none.variants = none.variants.map(({ recommended, ...rest }) => rest)
   await assert.rejects(
     decisionTool(store, ctx()).execute(none, exec()),
-    /exactly one variant carries a recommendation; none does/,
+    /exactly one variant must set recommended:true; none does/,
   )
 
   const both = decisionArgs()
-  both.variants[1] = { ...both.variants[1], recommendation: 'It puts the outcome first.' }
+  both.variants[1] = { ...both.variants[1], recommended: true }
   await assert.rejects(
     decisionTool(store, ctx()).execute(both, exec()),
-    /exactly one variant carries a recommendation; 2 do/,
+    /exactly one variant must set recommended:true; 2 do/,
+  )
+})
+
+test('a variant without a why is refused at the tool boundary', async () => {
+  const store = new RoundStore()
+  const missing = decisionArgs()
+  missing.variants[1] = { id: 'b', label: 'Outcome-first', path: 'fixtures/outcome-first.html', recommended: false }
+  await assert.rejects(
+    decisionTool(store, ctx()).execute(missing, exec()),
+    /variants\[1\]\.why must be a non-empty string/,
+  )
+})
+
+test('the retired variant recommendation string is refused, not dropped', async () => {
+  const store = new RoundStore()
+  const args = decisionArgs()
+  args.variants[0] = {
+    id: 'a',
+    label: 'Verb-first',
+    path: 'fixtures/verb-first.html',
+    recommendation: 'It is the smaller change.',
+    recommended: true,
+  }
+  await assert.rejects(
+    decisionTool(store, ctx()).execute(args, exec()),
+    /variants\[0\]\.recommendation is not a field/,
+    'the old schema is a breaking change: the host refuses the retired field',
   )
 })
 
@@ -254,6 +292,8 @@ test('a test gate resolves pass with the observation', async () => {
     builtAt: '2026-10-29T18:04:00+08:00',
   })
   assert.equal(round.runThis, 'pnpm preview --port 4173', 'the command is recorded as text, nothing more')
+  assert.equal(round.session.id, 'session-1', 'a test gate carries its session too')
+  assert.equal(round.session.origin, 'root')
   assert.equal('warmStart' in round, false, 'the retired field is gone from the record')
   assert.equal('start' in round, false, 'the round records no start: the tab owns no process')
   store.test(round.id, { verdict: 'pass', observed: 'One toast, no duplicate.' })
@@ -286,4 +326,151 @@ test('a test gate can be cancelled instead of answered', async () => {
 
   const result = await pending
   assert.equal(result.status, 'cancelled', 'the waiting tool call sees the cancel')
+})
+
+/** A context whose session service answers headers by id, for the lineage walk. */
+function sessionsCtx(headers) {
+  return {
+    get: (name) =>
+      name === 'sessions'
+        ? { get: (id) => (headers[id] === undefined ? undefined : { header: headers[id] }) }
+        : undefined,
+  }
+}
+
+/** Open one decision round through a live header, settle it, and return the round. */
+async function roundForRuntimeHeader(headers, runtimeHeader) {
+  const store = new RoundStore()
+  const run = exec(runtimeHeader.id)
+  run.agent.session = { header: runtimeHeader }
+  const pending = decisionTool(store, sessionsCtx(headers)).execute(decisionArgs(), run)
+  const round = await firstRound(store)
+  store.decide(round.id, { verdict: 'cancel', comments: [], note: '' })
+  await pending
+  return round
+}
+
+test('a fork above a subagent ends the lineage at the direct parent', async () => {
+  // DSH historical forks keep `parentSession` but carry no `origin`. They are
+  // not subagents, so the walk must stop at the fork instead of climbing into
+  // its source — otherwise the round shows up in a tab it does not belong to.
+  const forkRound = await roundForRuntimeHeader(
+    {
+      fork: { id: 'fork', cwd: HERE, parentSession: 'source' },
+      source: { id: 'source', cwd: HERE },
+      child: { id: 'child', cwd: HERE },
+    },
+    { id: 'child', cwd: HERE, parentSession: 'fork', origin: 'subagent', delegationDepth: 1 },
+  )
+  assert.deepEqual(forkRound.session.lineage, ['fork'], 'the fork is the whole lineage above the child')
+  assert.equal(belongsTo(forkRound, 'child'), true)
+  assert.equal(belongsTo(forkRound, 'fork'), true, 'the direct parent still sees the round')
+  assert.equal(belongsTo(forkRound, 'source'), false, 'the fork source is not an ancestor of this round')
+
+  const rootRound = await roundForRuntimeHeader(
+    { root: { id: 'root', cwd: HERE }, child: { id: 'child', cwd: HERE } },
+    { id: 'child', cwd: HERE, parentSession: 'root', origin: 'subagent', delegationDepth: 1 },
+  )
+  assert.deepEqual(rootRound.session.lineage, ['root'], 'an ordinary root parent is the whole lineage')
+
+  const nestedRound = await roundForRuntimeHeader(
+    {
+      root: { id: 'root', cwd: HERE },
+      parent: { id: 'parent', cwd: HERE, parentSession: 'root', origin: 'subagent', delegationDepth: 1 },
+      child: { id: 'child', cwd: HERE },
+    },
+    { id: 'child', cwd: HERE, parentSession: 'parent', origin: 'subagent', delegationDepth: 2 },
+  )
+  assert.deepEqual(
+    nestedRound.session.lineage,
+    ['root', 'parent'],
+    'a genuine subagent chain still walks to the root, root-first',
+  )
+})
+
+test('a subagent round carries its session and a root-first lineage', async () => {
+  const headers = {
+    'root-session': { id: 'root-session', cwd: HERE, isSeeded: false, delegationDepth: 0 },
+    'parent-session': {
+      id: 'parent-session',
+      cwd: HERE,
+      isSeeded: false,
+      parentSession: 'root-session',
+      origin: 'subagent',
+      delegationDepth: 1,
+    },
+    // The service's copy of the child disagrees on purpose: the live header must win.
+    'child-session': { id: 'child-session', cwd: HERE, isSeeded: false },
+  }
+  const store = new RoundStore()
+  const run = exec('child-session')
+  run.agent.session = {
+    header: {
+      id: 'child-session',
+      cwd: HERE,
+      isSeeded: false,
+      parentSession: 'parent-session',
+      origin: 'subagent',
+      delegationDepth: 2,
+    },
+  }
+  const pending = decisionTool(store, sessionsCtx(headers)).execute(decisionArgs(), run)
+  const round = await firstRound(store)
+  assert.equal(round.sessionId, 'child-session', 'the session id keeps the shape the routes already filter on')
+  assert.deepEqual(
+    round.session,
+    {
+      id: 'child-session',
+      parentSession: 'parent-session',
+      origin: 'subagent',
+      delegationDepth: 2,
+      lineage: ['root-session', 'parent-session'],
+    },
+    'the live header wins, and the lineage runs root-first',
+  )
+  store.decide(round.id, { verdict: 'cancel', comments: [], note: '' })
+  assert.equal((await pending).status, 'cancelled')
+})
+
+test('the session service is the fallback, and a missing header is not an error', async () => {
+  const store = new RoundStore()
+  const headers = {
+    'service-child': {
+      id: 'service-child',
+      cwd: HERE,
+      parentSession: 'service-root',
+      origin: 'subagent',
+      delegationDepth: 1,
+    },
+    'service-root': { id: 'service-root', cwd: HERE, delegationDepth: 0 },
+  }
+  const servicePending = decisionTool(store, sessionsCtx(headers)).execute(decisionArgs(), exec('service-child'))
+  const fromService = await firstRound(store)
+  assert.deepEqual(
+    fromService.session,
+    {
+      id: 'service-child',
+      parentSession: 'service-root',
+      origin: 'subagent',
+      delegationDepth: 1,
+      lineage: ['service-root'],
+    },
+    'without a live header the session service answers',
+  )
+  store.decide(fromService.id, { verdict: 'cancel', comments: [], note: '' })
+  await servicePending
+
+  const storeWithoutService = new RoundStore()
+  const args = decisionArgs()
+  args.variants[0].path = 'tests/fixtures/verb-first.html'
+  args.variants[1].path = 'tests/fixtures/outcome-first.html'
+  const orphanPending = decisionTool(storeWithoutService, { get: () => undefined }).execute(args, exec('orphan-session'))
+  const orphan = await firstRound(storeWithoutService)
+  assert.deepEqual(
+    orphan.session,
+    { id: 'orphan-session', parentSession: null, origin: 'root', delegationDepth: 0, lineage: [] },
+    'without any header the round still opens, with no lineage',
+  )
+  storeWithoutService.decide(orphan.id, { verdict: 'cancel', comments: [], note: '' })
+  await orphanPending
 })

@@ -8,6 +8,15 @@ window.__ModuleLoader__.load({
     const TAB_ID = 'dsh-collaborative-clarity'
     const NS = 'collaborativeClarity'
     const API = '/clarity/api'
+    // The host's fenced, read-only history read. Document-relative on purpose —
+    // no leading slash — because the tab is served under the GUI's own root, and
+    // the same-origin cookie rides along without asking the transport for it.
+    const HISTORY_ROUTE = 'api/clarity.history'
+    // A settlement is written to the log a moment after the result exists, and an
+    // SSE burst can carry several in one tick. One read per quiet window keeps a
+    // busy conversation from turning every event into a corpus walk, while the
+    // first screen still reads at once (the effect below, no debounce there).
+    const HISTORY_DEBOUNCE = 250
 
     const HAIRLINE = '0.5px solid var(--dsw-alias-border-l2)'
     const MUTED = 'var(--dsw-alias-label-tertiary)'
@@ -147,7 +156,9 @@ window.__ModuleLoader__.load({
         'header.realTest': 'Real test',
         'header.decision': 'Decision',
         'header.candidate': 'Version: ',
+        'header.fromSubagent': 'From a subagent',
         'advice.why': 'why',
+        'advice.recommended': 'Recommended',
         'advice.cost': 'cost',
         'fidelity.real': 'real',
         'fidelity.mocked': 'mock',
@@ -234,7 +245,10 @@ window.__ModuleLoader__.load({
         'bubble.variant': 'variant {label}',
         'bubble.note': 'Note',
         'bubble.noteLine': 'Note: {note}',
+        'bubble.partial': 'Partial record: background result not collected.',
         'record.observed': 'Observed',
+        'record.partial':
+          'Partial record: the background result was not collected, so the selected variant and comments may be missing.',
         'strip.overview': 'Overview',
         'strip.waiting': 'Waiting',
         'strip.label': 'Rounds',
@@ -249,6 +263,7 @@ window.__ModuleLoader__.load({
         'overview.selected': 'chose {label}',
         'overview.comments': '{count} comments',
         'overview.cancelled': 'Cancelled',
+        'overview.partial': 'partial',
         'overview.heading': 'Design process',
         'overview.meta': 'Conversation {id} · exported {at}',
         'bubble.copy': 'Copy',
@@ -259,7 +274,9 @@ window.__ModuleLoader__.load({
         'header.realTest': '真机测试',
         'header.decision': '决定',
         'header.candidate': '版本：',
-        'advice.why': '推荐',
+        'header.fromSubagent': '来自子代理',
+        'advice.why': '理由',
+        'advice.recommended': '推荐',
         'advice.cost': '代价',
         'fidelity.real': '真实',
         'fidelity.mocked': '模拟',
@@ -346,7 +363,9 @@ window.__ModuleLoader__.load({
         'bubble.variant': '变体 {label}',
         'bubble.note': '说明',
         'bubble.noteLine': '说明：{note}',
+        'bubble.partial': '记录不完整：后台结果未被收集。',
         'record.observed': '观察',
+        'record.partial': '记录不完整：后台结果未被收集，选中的变体与批注可能缺失。',
         'strip.overview': '总览',
         'strip.waiting': '等待中',
         'strip.label': '轮次',
@@ -361,6 +380,7 @@ window.__ModuleLoader__.load({
         'overview.selected': '选中 {label}',
         'overview.comments': '{count} 批注',
         'overview.cancelled': '已取消',
+        'overview.partial': '不完整',
         'overview.heading': '设计流程',
         'overview.meta': '会话 {id} · 导出于 {at}',
         'bubble.copy': '复制',
@@ -497,6 +517,20 @@ window.__ModuleLoader__.load({
     const adviceRow = { display: 'flex', alignItems: 'flex-start', gap: '5px' }
     const adviceLabel = { flex: 'none', width: '2.6em', fontWeight: 650, letterSpacing: '.06em', color: MUTED, whiteSpace: 'nowrap' }
     const adviceValue = { flex: '1 1 0', minWidth: 0, color: 'var(--dsw-alias-label-secondary)' }
+    // A light marker on the one card the round recommends; the other card carries
+    // its own why without it, so the mark keeps meaning rather than decorating both.
+    const recommendedTag = {
+      display: 'inline-block',
+      alignSelf: 'flex-start',
+      padding: '0 6px',
+      border: HAIRLINE,
+      borderRadius: '99px',
+      background: 'var(--dsw-alias-bg-layer-2)',
+      color: BRAND,
+      fontSize: '10px',
+      lineHeight: '15px',
+      fontWeight: 650,
+    }
     const sourceLine = {
       padding: '0 8px 5px',
       color: MUTED,
@@ -1095,6 +1129,13 @@ window.__ModuleLoader__.load({
     function Header(props) {
       const round = props.round
       const isTest = round.kind === 'test'
+      // A subagent's session has no row of its own; saying where a round came
+      // from is the one thing the tab cannot otherwise show. A live round carries
+      // it in `session`; a record read back from the history route carries it as
+      // the boolean it was folded into.
+      const fromSubagent =
+        round.fromSubagent === true ||
+        (round.session !== null && typeof round.session === 'object' && round.session.origin === 'subagent')
       // A test round's decision string is composed for the model ("Real test: …").
       // It is not what a person should read at the top of the tab, so the title is
       // the kind and the candidate moves into the meta line.
@@ -1103,6 +1144,7 @@ window.__ModuleLoader__.load({
         { style: section },
         isTest ? null : h('div', { style: eyebrow }, t('header.decision')),
         h('h2', { style: title }, isTest ? t('header.realTest') : round.decision),
+        fromSubagent ? h('div', { style: { ...meta, color: MUTED, fontSize: '10px' } }, t('header.fromSubagent')) : null,
         round.context ? h('p', { style: context }, round.context) : null,
         isTest
           ? h('div', { style: meta }, h('span', null, h('b', null, t('header.candidate')), round.candidate))
@@ -1110,16 +1152,44 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * A variant's argument, falling back to the retired `recommendation` string.
+     *
+     * A round stored before the schema split carried one sentence on the one variant
+     * it argued for. The log is read, never rewritten, so an old record still shows
+     * that sentence where every new variant carries its own `why`.
+     */
+    function whyOf(variant) {
+      if (typeof variant.why === 'string' && variant.why !== '') return variant.why
+      return typeof variant.recommendation === 'string' ? variant.recommendation : ''
+    }
+
+    /** Whether a variant is the round's recommendation, including a round stored before the flag. */
+    function isRecommended(variant) {
+      if (variant.recommended === true) return true
+      // A boolean is the new shape and it wins; only a round without one falls back
+      // to the old sentence, which was itself the "recommended" signal.
+      if (typeof variant.recommended === 'boolean') return false
+      return typeof variant.recommendation === 'string' && variant.recommendation !== ''
+    }
+
     function Advice(props) {
       const variant = props.variant
       const rows = []
-      if (variant.recommendation) {
+      const recommended = isRecommended(variant)
+      if (recommended) {
+        rows.push(
+          h('div', { key: 'recommended', style: adviceRow }, h('span', { style: recommendedTag }, t('advice.recommended'))),
+        )
+      }
+      const why = whyOf(variant)
+      if (why !== '') {
         rows.push(
           h(
             'div',
-            { key: 'recommendation', style: adviceRow },
-            h('span', { style: { ...adviceLabel, color: BRAND } }, t('advice.why')),
-            h('span', { style: adviceValue }, variant.recommendation),
+            { key: 'why', style: adviceRow },
+            h('span', { style: recommended ? { ...adviceLabel, color: BRAND } : adviceLabel }, t('advice.why')),
+            h('span', { style: adviceValue }, why),
           ),
         )
       }
@@ -1301,9 +1371,12 @@ window.__ModuleLoader__.load({
 
     function DecisionView(props) {
       const round = props.round
-      // The recommendation is the variant that carries its own sentence. A round
-      // stored before that shape existed falls back to its first variant.
-      const recommended = round.variants.find((variant) => variant.recommendation)
+      // The recommended variant is the one that sets `recommended: true`. A round
+      // stored before that flag existed still carries the old `recommendation`
+      // sentence on the variant it recommended; fall back to it, then to the first.
+      const recommended =
+        round.variants.find((variant) => variant.recommended === true) ??
+        round.variants.find((variant) => variant.recommendation)
       const recommendedId = (recommended ?? round.variants[0] ?? {}).id ?? null
       const draft = draftOf(round.id, recommendedId)
       const [selected, setSelected] = useRemembered(draft, 'selected')
@@ -2224,6 +2297,28 @@ window.__ModuleLoader__.load({
       },
     }
 
+    // What the history read listens to. It is deliberately narrower than
+    // `roundFeed`: a round opening writes nothing to the log, so re-reading the
+    // corpus for it would be a fifty-session walk that can only answer what the
+    // screen already knows. A settlement (`decided` / `tested`), a reconnect
+    // (`open`) and the first screen do change the answer.
+    const historyFeed = {
+      listeners: new Set(),
+      subscribe(listener) {
+        historyFeed.listeners.add(listener)
+        return () => historyFeed.listeners.delete(listener)
+      },
+      publish() {
+        for (const listener of [...historyFeed.listeners]) {
+          try {
+            listener()
+          } catch {
+            // One panel failing must not silence the others.
+          }
+        }
+      },
+    }
+
     // The conversation service, when the composition has one. The arena in
     // `apply` sets it; the tab body reads it for its history. A composition
     // without it keeps the tab and loses only the records — the open rounds
@@ -2290,6 +2385,98 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * The host's history for one conversation: itself and its subagent
+     * descendants, root first, each already folded to clarity call/result events.
+     *
+     * A restart, a refresh, and a chat window that never loaded this session all
+     * leave the tab with nothing in the log to fold. This route is the way back:
+     * same origin, so the cookie is the owner proof, and one read answers the
+     * whole tree. A 404 is the honest "no such conversation" and reads as an
+     * empty history; anything else is thrown so the caller can decide. A host
+     * without `fetch` — a test bench, an older embedding — is empty too, never a
+     * panel that throws on mount.
+     *
+     * @param {string} sessionId - the conversation whose history to read.
+     * @param {AbortSignal} [signal] - cancelled when the panel unmounts.
+     * @returns {Promise<object[]>} the sessions, each with its events.
+     */
+    async function historyOf(sessionId, signal) {
+      if (typeof fetch !== 'function') return []
+      const response = await fetch(HISTORY_ROUTE + '?sessionId=' + encodeURIComponent(sessionId), {
+        signal,
+        headers: { accept: 'application/json' },
+      })
+      if (!response.ok) {
+        if (response.status === 404) return []
+        throw new Error(`history failed (${response.status})`)
+      }
+      const body = await response.json().catch(() => null)
+      if (!body || !Array.isArray(body.sessions)) return []
+      return body.sessions
+    }
+
+    /**
+     * Fold the host's events into the records the tab reads back.
+     *
+     * Each session is folded on its own, through the very definition the
+     * transcript row uses: one `Map` of call id per round, `start` to open a
+     * context and `update` to settle it. A non-blocking round arrives as its
+     * pending result followed by the final the host wrote back, so the second
+     * update is what draws the row — the first leaves it unset, exactly as the
+     * fold does. Only a node the fold would have drawn becomes a record: pending,
+     * cancelled, errored and kind-mismatched results stay out, which is what
+     * keeps the strip's numbering equal to the transcript's.
+     *
+     * @param {object[]} sessions - the route's `sessions` array, root first.
+     * @returns {object[]} the settled records, oldest first, one per round id.
+     */
+    function historyFold(sessions) {
+      const records = []
+      const seen = new Set()
+      for (const session of Array.isArray(sessions) ? sessions : []) {
+        if (!session || typeof session !== 'object') continue
+        if (typeof session.sessionId !== 'string' || !Array.isArray(session.events)) continue
+        const rounds = new Map()
+        for (const event of session.events) {
+          const match = decisionNode.match(event)
+          if (match === null) continue
+          if (match.role === 'start') {
+            const start = { ...match, event, location: { kind: 'unresolved' } }
+            const context = {
+              key: 'clarity-round/' + match.id,
+              id: match.id,
+              start,
+              matches: [start],
+              current: new Map(),
+            }
+            rounds.set(match.id, { context, state: decisionNode.start(context, start) })
+            continue
+          }
+          if (match.role !== 'update') continue
+          const entry = rounds.get(match.id)
+          // A result whose call this session never carried: the fold leaves it
+          // pending too, so there is nothing to draw.
+          if (entry === undefined) continue
+          const applied = { ...match, event, location: { kind: 'unresolved' } }
+          entry.state = decisionNode.update({ ...entry.context, state: entry.state }, applied)
+          const node = decisionNode.buildViewNode({ ...entry.context, state: entry.state })
+          if (!node || !node.data || typeof node.data.roundId !== 'string') continue
+          if (seen.has(node.data.roundId)) continue
+          seen.add(node.data.roundId)
+          records.push({
+            ...node.data,
+            sessionId: session.sessionId,
+            sessionOrigin: session.origin,
+            // The tab the user sees is the root one; a child's record says so.
+            fromSubagent: session.origin === 'subagent',
+          })
+        }
+      }
+      records.sort((a, b) => (a.openedAt ?? a.time ?? 0) - (b.openedAt ?? b.time ?? 0))
+      return records
+    }
+
+    /**
      * The host's round, shaped as the fold would have shaped it.
      *
      * Used only for a round the host settled a moment ago, before the log has
@@ -2304,6 +2491,9 @@ window.__ModuleLoader__.load({
         verdict: typeof result.verdict === 'string' ? result.verdict : '',
         selected: typeof result.selected === 'string' ? result.selected : '',
         time: typeof round.createdAt === 'number' ? round.createdAt : 0,
+        // The number a round is named by counts from when it opened, so a host
+        // copy and a log record place it in the same seat.
+        openedAt: round.createdAt,
       }
       if (test) {
         data.candidate = typeof round.candidate === 'string' ? round.candidate : ''
@@ -2323,23 +2513,66 @@ window.__ModuleLoader__.load({
       return data
     }
 
-    /** The log's records plus the host's stand-ins, oldest first; the log wins a duplicate. */
-    function mergeRecords(log, standIns) {
-      const records = [...log]
-      const known = new Set(log.map((record) => record.roundId))
-      for (const round of standIns.values()) {
-        if (known.has(round.id)) continue
-        records.push(recordFromHost(round))
+    /**
+     * The log's records, the host's history and the host's stand-ins, oldest
+     * first; a duplicate keeps the first of the three, so the log wins and the
+     * history wins over the stand-in.
+     *
+     * Three sources because the tab is filled from three directions: the chat
+     * snapshot for this conversation, the host's route for a restart or a chat
+     * window that never loaded, and the copy the host still holds for the one
+     * breath between `decided` and `tool/result`.
+     */
+    function mergeRecords(log, history, standIns) {
+      const records = []
+      const seen = new Set()
+      const take = (list) => {
+        for (const record of Array.isArray(list) ? list : []) {
+          if (!record || typeof record.roundId !== 'string' || seen.has(record.roundId)) continue
+          seen.add(record.roundId)
+          records.push(record)
+        }
       }
-      records.sort((a, b) => (a.time || 0) - (b.time || 0))
+      take(log)
+      take(history)
+      take(standIns ? [...standIns.values()].map((round) => recordFromHost(round)) : [])
+      records.sort((a, b) => (a.openedAt ?? a.time ?? 0) - (b.openedAt ?? b.time ?? 0))
       return records
+    }
+
+    /**
+     * Whether a round belongs to one conversation.
+     *
+     * A subagent's round belongs to the subagent that opened it and to every
+     * conversation above it: the tab the user actually sees is the root one, so
+     * a child's round has to be answerable there too. `/decide` still names only
+     * the round id.
+     */
+    function belongsTo(round, sessionId) {
+      if (round === null || typeof round !== 'object') return false
+      if (typeof sessionId !== 'string' || sessionId === '') return false
+      if (round.sessionId === sessionId) return true
+      const lineage = round.session !== null && typeof round.session === 'object' ? round.session.lineage : null
+      return Array.isArray(lineage) && lineage.includes(sessionId)
+    }
+
+    /**
+     * The conversation whose row should carry the waiting mark.
+     *
+     * A subagent's session has no row of its own in the sidebar, so the root of
+     * its lineage is the row the user can actually see.
+     */
+    function visibleSessionOf(round) {
+      const lineage = round && round.session && Array.isArray(round.session.lineage) ? round.session.lineage : []
+      if (lineage.length > 0) return lineage[0]
+      return round && typeof round.sessionId === 'string' ? round.sessionId : ''
     }
 
     /** The open round the cursor names, or else the newest open round of the conversation. */
     function pickOpen(rounds, sessionId, cursor) {
       let newest = null
       for (const round of Array.isArray(rounds) ? rounds : []) {
-        if (!round || typeof round.id !== 'string' || round.sessionId !== sessionId || round.status !== 'open') continue
+        if (!round || typeof round.id !== 'string' || !belongsTo(round, sessionId) || round.status !== 'open') continue
         if (cursor !== undefined && round.id === cursor) return round
         if (newest === null || (round.createdAt || 0) >= (newest.createdAt || 0)) newest = round
       }
@@ -2373,6 +2606,12 @@ window.__ModuleLoader__.load({
           h('div', { style: { color: 'var(--dsw-alias-label-secondary)' } }, stamp(record.time)),
         ),
       ]
+      // A verdict the host rebuilt from the job's detail has no variant and no
+      // comments of its own. It is still drawn — losing the whole decision is
+      // worse — but it says what it does not have.
+      if (record.partial) {
+        body.push(h('div', { key: 'partial', style: { color: MUTED, fontSize: '10px', lineHeight: '15px' } }, t('record.partial')))
+      }
       if (!isTest) {
         for (const variant of record.variants || []) {
           body.push(
@@ -2453,7 +2692,17 @@ window.__ModuleLoader__.load({
       // Inside the panel the strip is already above it, so `inline` drops the
       // scope root and the padding; used alone it is still a whole screen.
       const inner = [
-        h(Header, { round: { kind: record.kind, decision: record.decision, context: record.context, candidate: record.candidate } }),
+        h(Header, {
+          round: {
+            kind: record.kind,
+            decision: record.decision,
+            context: record.context,
+            candidate: record.candidate,
+            // A history record says where it came from; the live round carries
+            // the same fact inside `session`.
+            fromSubagent: record.fromSubagent,
+          },
+        }),
         ...body,
       ]
       if (props.inline) return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } }, inner)
@@ -2587,12 +2836,15 @@ window.__ModuleLoader__.load({
           roundId: record.roundId,
           question: record.kind === 'test' ? record.candidate : record.decision,
           verdict: record.verdict,
-          time: record.time || 0,
+          // The number counts from when the round opened, not from when it was
+          // answered: a subagent round opened first keeps `#1` when a later root
+          // round settles before it.
+          time: record.openedAt ?? record.time ?? 0,
           record,
         })
       }
       for (const round of Array.isArray(rounds) ? rounds : []) {
-        if (!round || typeof round.id !== 'string' || round.sessionId !== sessionId || seen.has(round.id)) continue
+        if (!round || typeof round.id !== 'string' || !belongsTo(round, sessionId) || seen.has(round.id)) continue
         seen.add(round.id)
         items.push({
           number: 0,
@@ -2633,6 +2885,8 @@ window.__ModuleLoader__.load({
       for (const item of items) {
         lines.push(`- **#${item.number}** ${entryWord(item)} · ${String(item.question || '')}`)
         const record = item.record
+        // A rebuilt verdict is exported with the same caveat the tab draws.
+        if (record && record.partial) lines.push('  - ' + t('record.partial'))
         if (record && record.kind !== 'test') {
           const labels = {}
           for (const variant of record.variants || []) labels[variant.id] = variant.label
@@ -2662,6 +2916,7 @@ window.__ModuleLoader__.load({
             `<li><p class="q"><b>#${item.number}</b> ${escape(item.question)}</p>`,
             `<p class="m">${escape(entryWord(item))}</p>`,
           ]
+          if (record && record.partial) parts.push(`<p class="c">${escape(t('record.partial'))}</p>`)
           if (record && record.kind !== 'test') {
             const labels = {}
             for (const variant of record.variants || []) labels[variant.id] = variant.label
@@ -2816,6 +3071,9 @@ window.__ModuleLoader__.load({
                     { style: overviewMeta },
                     h('span', { style: { ...stripNum, color: MUTED } }, '#' + item.number),
                     h('span', { style: { fontWeight: 600, color: item.round !== undefined ? '#9a5b00' : 'inherit' } }, entryWord(item)),
+                    record && record.partial
+                      ? h('span', { style: { color: '#9a5b00', fontWeight: 600 } }, t('overview.partial'))
+                      : null,
                     record && record.kind !== 'test' && record.selected
                       ? h('span', null, t('overview.selected', { label: labelOf(labels, record.selected) }))
                       : null,
@@ -2867,6 +3125,15 @@ window.__ModuleLoader__.load({
       const cursor = params && typeof params.roundId === 'string' && params.roundId !== '' ? params.roundId : undefined
       const [state, setState] = React.useState({ loading: true, error: null, rounds: [] })
       const [view, setView] = React.useState('round')
+      // The host's own history of this conversation, folded: the way back when
+      // the chat snapshot is empty — a restart, a refresh, a chat window that
+      // never loaded this session. It arrives on its own and never blocks the
+      // first screen; the open rounds are already on their way from `/rounds`.
+      const [historyRecords, setHistoryRecords] = React.useState([])
+      // Whether that read has answered once. Its `loading` is what keeps an empty
+      // tab from claiming "No round is open" before it knows: the log, the host's
+      // history and the stand-ins are three separate answers to one question.
+      const [historyState, setHistoryState] = React.useState('loading')
       // Settled copies the host still holds for rounds the log has not landed
       // yet. The log wins a duplicate, so the map empties as the log catches up.
       const standIns = React.useRef(new Map())
@@ -2902,6 +3169,82 @@ window.__ModuleLoader__.load({
         return () => clearTimeout(timer)
       }, [history, tick])
 
+      // The one read that survives a restart: the host walks this conversation
+      // and its subagent descendants and answers with their clarity events, and
+      // `historyFold` turns them into the same records the log produces. It is an
+      // effect, never a render: a fetch in the body would fire on every re-render
+      // — once per keystroke in the compose box of the round below.
+      //
+      // The first screen reads at once. After that, a settlement is written to the
+      // log a moment after it happens and a burst can carry several at once, so
+      // those triggers go through a 250ms trailing debounce and a single read in
+      // flight: a trigger during it is remembered once, not once per event. A
+      // newer read owns the screen — an answer whose read has been superseded is
+      // dropped — and unmount or a session change aborts the request and silences
+      // whatever still lands.
+      React.useEffect(() => {
+        // Not every embedding that loads this bundle has `AbortController`; without
+        // one the read simply runs to its end, and `live` keeps the stale answer
+        // out of a panel that is gone.
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        const signal = controller === null ? undefined : controller.signal
+        let live = true
+        let ticket = 0
+        let inFlight = false
+        let queued = false
+        let timer = null
+        setHistoryState('loading')
+        const load = async () => {
+          if (!live) return
+          if (inFlight) {
+            // The burst is one refresh: remember that it needs a re-read, and let
+            // the read in flight start it when it lands.
+            queued = true
+            return
+          }
+          inFlight = true
+          const mine = ++ticket
+          let sessions = []
+          try {
+            sessions = await historyOf(props.sessionId, signal)
+          } catch {
+            // A route that is missing, fenced off, or broken costs the history and
+            // never the panel: the open rounds and the log are still on screen.
+            sessions = []
+          }
+          inFlight = false
+          if (!live) return
+          // Only the newest read answers: a ticket overtaken while it waited must
+          // not paint the screen, even if it lands last.
+          if (mine === ticket) {
+            setHistoryRecords(historyFold(sessions))
+            setHistoryState('ready')
+          }
+          if (queued) {
+            queued = false
+            load()
+          }
+        }
+        const schedule = () => {
+          if (timer !== null) clearTimeout(timer)
+          timer = setTimeout(() => {
+            timer = null
+            load()
+          }, HISTORY_DEBOUNCE)
+        }
+        load()
+        // `historyFeed`, not `roundFeed`: a round opening writes nothing to the
+        // log, and reading the corpus for it would answer only what is already on
+        // screen. A settlement and a reconnect do change the answer.
+        const unsubscribe = historyFeed.subscribe(schedule)
+        return () => {
+          live = false
+          if (timer !== null) clearTimeout(timer)
+          if (controller !== null) controller.abort()
+          unsubscribe()
+        }
+      }, [props.sessionId])
+
       React.useEffect(() => {
         let live = true
         let ticket = 0
@@ -2912,7 +3255,7 @@ window.__ModuleLoader__.load({
           try {
             const body = await api('/rounds?sessionId=' + encodeURIComponent(props.sessionId))
             rounds = (Array.isArray(body.rounds) ? body.rounds : []).filter(
-              (round) => round && round.sessionId === props.sessionId && round.status === 'open',
+              (round) => round && belongsTo(round, props.sessionId) && round.status === 'open',
             )
             // The cursor names a round that is neither open nor in the log yet.
             // The host may still hold the copy it settled a moment ago, in this
@@ -2922,7 +3265,7 @@ window.__ModuleLoader__.load({
             if (!known && cursor !== undefined && !logNow().some((record) => record.roundId === cursor)) {
               try {
                 const single = await api('/round?id=' + encodeURIComponent(cursor))
-                if (single.round && single.round.sessionId === props.sessionId && single.round.status !== 'open') standIn = single.round
+                if (single.round && belongsTo(single.round, props.sessionId) && single.round.status !== 'open') standIn = single.round
               } catch {
                 // Nowhere to be had: the fallback below is the answer.
               }
@@ -2950,7 +3293,7 @@ window.__ModuleLoader__.load({
         // null of the first render would keep re-reading an empty log.
       }, [cursor, props.sessionId, history])
 
-      const records = mergeRecords(logNow(), standIns.current)
+      const records = mergeRecords(logNow(), historyRecords, standIns.current)
       const items = entriesOf(records, state.rounds, props.sessionId)
       const ordered = stripOrder(items)
 
@@ -2967,8 +3310,9 @@ window.__ModuleLoader__.load({
         return h('div', scope(rootPadded), h('div', { style: { color: MUTED } }, t('state.reading')))
       }
 
-      // What is on screen, derived on every render from three sources: the
-      // host's open rounds, the log's records, and the host's stand-ins.
+      // What is on screen, derived on every render from four sources: the host's
+      // open rounds, and the three record sources merged above — the log, the
+      // host's history and the host's stand-ins.
       const open = pickOpen(state.rounds, props.sessionId, cursor)
       let entry = null
       if (cursor !== undefined) {
@@ -2994,7 +3338,12 @@ window.__ModuleLoader__.load({
             onOverview: () => setView('overview'),
           })
       if (entry === null) {
-        if (state.loading) return h('div', scope(rootPadded), h('div', { style: { color: MUTED } }, t('state.reading')))
+        // The history read is part of "is anything on screen at all": until it has
+        // answered once, "No round is open" would be a claim the panel cannot make
+        // yet — the record it is looking for may be the one still in flight.
+        if (state.loading || historyState === 'loading') {
+          return h('div', scope(rootPadded), h('div', { style: { color: MUTED } }, t('state.reading')))
+        }
         return h(
           'div',
           scope(rootPadded),
@@ -3061,12 +3410,15 @@ window.__ModuleLoader__.load({
       const release = publishPendingInteraction === null
         ? null
         : publishPendingInteraction(
-            { key: round.id, kind: 'question', sessionId: round.sessionId },
+            // The row the user sees: a subagent's session has none, so its
+            // round's warning belongs on the root conversation's row.
+            { key: round.id, kind: 'question', sessionId: visibleSessionOf(round) },
             async () => {},
           )
       pending.set(round.id, {
         id: round.id,
         sessionId: round.sessionId,
+        session: round.session || null,
         decision: round.decision,
         kind: round.kind,
         createdAt: round.createdAt || Date.now(),
@@ -3100,7 +3452,7 @@ window.__ModuleLoader__.load({
     function latestPendingFor(sessionId) {
       let latest = null
       for (const entry of pending.values()) {
-        if (entry.sessionId !== sessionId) continue
+        if (!belongsTo(entry, sessionId)) continue
         if (latest === null || (entry.createdAt || 0) >= (latest.createdAt || 0)) latest = entry
       }
       return latest
@@ -3126,7 +3478,7 @@ window.__ModuleLoader__.load({
           pendingListeners.delete(force)
         }
       }, [])
-      const waiting = [...pending.values()].filter((round) => round.sessionId === props.sessionId)
+      const waiting = [...pending.values()].filter((round) => belongsTo(round, props.sessionId))
       if (waiting.length === 0) return null
       const latest = waiting[waiting.length - 1]
       return h(
@@ -3247,6 +3599,8 @@ window.__ModuleLoader__.load({
       if (data.candidate || data.decision) lines.push(data.candidate || data.decision)
       const line = verdictLine(data)
       if (line !== '') lines.push(line)
+      // The copy is what leaves the app; it must not read as a complete record.
+      if (data.partial) lines.push(t('bubble.partial'))
       if (data.observed) lines.push(data.observed)
       for (const comment of Array.isArray(data.comments) ? data.comments : []) {
         lines.push(anchorLabel(comment.anchor) + ' — ' + comment.text)
@@ -3274,9 +3628,12 @@ window.__ModuleLoader__.load({
     /**
      * The advice a round gave, kept as the call gave it.
      *
-     * The record a user reads back days later is mostly this: what was asked,
-     * what was recommended, and what it cost. The artifact itself is not in the
-     * log — its path is, and the file is the record (round 0002's rule).
+     * The record a user reads back days later is mostly this: what was asked, each
+     * variant's own why, and what it cost. A round stored before the schema split
+     * carried one `recommendation` sentence; it reads back as that variant's why
+     * and as the recommendation, so an old log renders without being rewritten.
+     * The artifact itself is not in the log — its path is, and the file is the
+     * record (round 0002's rule).
      */
     function adviceOf(variants) {
       const list = []
@@ -3293,7 +3650,8 @@ window.__ModuleLoader__.load({
                 : baseName(path),
           path,
           note: typeof variant.note === 'string' ? variant.note : '',
-          recommendation: typeof variant.recommendation === 'string' ? variant.recommendation : '',
+          why: whyOf(variant),
+          recommended: isRecommended(variant),
           cost: Array.isArray(variant.cost) ? variant.cost.filter((item) => typeof item === 'string') : [],
           real: Array.isArray(variant.real) ? variant.real.filter((item) => typeof item === 'string') : [],
           mocked: Array.isArray(variant.mocked) ? variant.mocked.filter((item) => typeof item === 'string') : [],
@@ -3397,7 +3755,17 @@ window.__ModuleLoader__.load({
           roundId: value.roundId,
           verdict: value.verdict,
           selected: typeof value.selected === 'string' ? value.selected : '',
+          // The host marks a final it could only rebuild from the job's detail.
+          // Keep the marker so the row and the record can say what is missing;
+          // never let the missing fields read as an empty answer.
+          partial: value.partial === true,
           time: typeof event.time === 'number' ? event.time : 0,
+          // When the round opened, not when it was answered: `#N` is assigned by
+          // the first, so settling never renumbers the strip (round 0035's rule).
+          openedAt:
+            context.start && context.start.event && typeof context.start.event.time === 'number'
+              ? context.start.event.time
+              : event.time,
         }
         if (state.kind === 'test') {
           data.candidate = state.label
@@ -3459,6 +3827,7 @@ window.__ModuleLoader__.load({
       const lead = data.candidate || data.decision
       if (lead) body.push(h('div', { key: 'question', style: bubbleQuestion }, lead))
       body.push(h('div', { key: 'verdict', style: bubbleVerdict }, verdictLine(data)))
+      if (data.partial) body.push(h('div', { key: 'partial', style: bubblePartial }, t('bubble.partial')))
       if (data.observed) body.push(h('div', { key: 'observed', style: bubbleObserved }, data.observed))
       const comments = Array.isArray(data.comments) ? data.comments : []
       if (comments.length > 0) {
@@ -3559,6 +3928,7 @@ window.__ModuleLoader__.load({
     }
     const bubbleQuestion = { color: MUTED, fontSize: '12px', lineHeight: '18px' }
     const bubbleVerdict = { marginTop: '3px' }
+    const bubblePartial = { marginTop: '1px', color: MUTED, fontSize: '11px', lineHeight: '16px' }
     const bubbleComments = {
       listStyle: 'none',
       margin: '6px 0 0',
@@ -3789,6 +4159,9 @@ window.__ModuleLoader__.load({
               // The dot is an aid; a failed refresh must not break the stream.
             }
             roundFeed.publish()
+            // A reconnect may have missed a settlement: the log is re-read once
+            // the tab is back, debounced like any other history trigger.
+            historyFeed.publish()
             openWaitingRound()
           }
           source.addEventListener('open', () => {
@@ -3804,7 +4177,7 @@ window.__ModuleLoader__.load({
             if (!round) return
             rememberPending(round)
             roundFeed.publish()
-            if (round.sessionId !== ctx.sidebarRight.mounted.getSnapshot()) return
+            if (!belongsTo(round, ctx.sidebarRight.mounted.getSnapshot())) return
             openRound(round.id)
           })
           const forget = (event) => {
@@ -3815,6 +4188,9 @@ window.__ModuleLoader__.load({
               // The feed refresh below still reconciles the whole set.
             }
             roundFeed.publish()
+            // The settlement is what the log is about to carry, and the tab's
+            // history is a fold of that log: this is the one trigger worth a read.
+            historyFeed.publish()
           }
           source.addEventListener('decided', forget)
           source.addEventListener('tested', forget)
@@ -3831,6 +4207,7 @@ window.__ModuleLoader__.load({
         isAnchor,
         MESSAGES,
         STYLE_RULES,
+        Header,
         DecisionView,
         TestView,
         RecordView,
@@ -3846,6 +4223,10 @@ window.__ModuleLoader__.load({
         recordsFromChat,
         recordFromHost,
         mergeRecords,
+        historyOf,
+        historyFold,
+        HISTORY_ROUTE,
+        belongsTo,
         pickOpen,
         historySourceFor,
         decisionNode,

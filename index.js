@@ -21,6 +21,16 @@ import { renderArtifact } from './artifacts.js'
 /** The route prefix the browser half fetches from. */
 export const API_PREFIX = '/clarity/api'
 
+/**
+ * The history route's exact path.
+ *
+ * It sits under `/api` rather than `/clarity/api` on purpose: the Connection's
+ * exact Fetch registry owns `/api` routes, admits only the authenticated owner
+ * Peer, and scopes the registration to the fiber that read it. The browser
+ * calls it same-origin with its cookie, like every other `/api` request.
+ */
+export const HISTORY_PATH = '/api/clarity.history'
+
 /** Cordis plugin name, used by loader diagnostics. */
 export const name = 'collaborative-clarity'
 
@@ -49,9 +59,9 @@ const MAX_BODY_BYTES = 36 * 1024 * 1024
 export const GUIDANCE_SECTION = 'clarity:guidance'
 export const GUIDANCE_ORDER = 2950
 export const GUIDANCE_TEXT = [
-  'Open a clarity_round when a request leaves a visual or behavioural choice open — "make it nicer", "A or B", which layout — or when it criticises something already rendered: show the choice, name your recommendation, and wait, before writing any implementation.',
+  'Open a clarity_round when a request leaves a visual or behavioural choice open — "make it nicer", "A or B", which layout — or when it criticises something already rendered: show the choice, say which variant you recommend, and wait, before writing any implementation.',
   'Open one blocking round before you build a core that is not yet decided — a new mechanism, a data model, a flow that is hard to undo — and let the artifact be that core: data flow, invariants, failure modes. A wrong core is the expensive kind of wrong; a wrong surface can be revised. When the request has already fixed the shape, there is nothing to decide: build it.',
-  'Blocking is the default. When the backend can proceed without the answer, pass blocking: false: the call returns at once with the round and job ids, and the decision arrives as a background job completion you collect with job_output; if the backend was ready first, implement your recommendation and say so, and if the decision rejects it, take the change back out. The tab shows one round at a time, newest first: a second open round waits behind the visible one, so do not open two expecting both on screen.',
+  'Blocking is the default. When the backend can proceed without the answer, pass blocking: false: the call returns at once with the round and job ids, and the decision arrives as a background job completion you collect with job_output; if the backend was ready first, implement the recommended variant and say so, and if the decision rejects it, take the change back out. A subagent\'s background round is held until the user answers because the job would be cancelled if the subagent is disposed first; the result carries downgraded: true. For a genuinely background round, open it from the root conversation. The tab shows one round at a time, newest first: a second open round waits behind the visible one, so do not open two expecting both on screen.',
   'Once a direction is accepted, finish the work and report — do not call it tested until a clarity_test gate passes, because a green contract run is not a person running the scenario. Do not open a round to confirm a decided thing, to ask permission, or to split one task into approvals. One decision per round.',
   'A summary is derived, not remembered: before you compress a round or a document into prose — a record, a changelog line, a report — re-read the final draft at the path it names, because it may have changed since the round closed; never summarize the version you remember. The draft is also one description among several: make the other documents, comments and user-facing text agree with it in the same pass — a sentence that still describes the old shape is a conflict to fix, not a leftover.',
 ].join('\n\n')
@@ -72,10 +82,13 @@ const VARIANT_SCHEMA = {
     real: { type: 'array', items: { type: 'string' }, description: 'What this artifact actually is.' },
     mocked: { type: 'array', items: { type: 'string' }, description: 'What is faked.' },
     omitted: { type: 'array', items: { type: 'string' }, description: 'What is deliberately not shown.' },
-    recommendation: {
+    why: {
       type: 'string',
-      description:
-        'One sentence arguing for this variant. Exactly one variant in the round carries it; that variant is the recommendation, and the sentence is shown inside its card.',
+      description: 'One sentence arguing for this variant. Every variant carries its own why.',
+    },
+    recommended: {
+      type: 'boolean',
+      description: 'Exactly one variant sets this true; it is the round recommendation.',
     },
     cost: {
       type: 'array',
@@ -87,7 +100,7 @@ const VARIANT_SCHEMA = {
 }
 
 /** The fields a variant may carry — the same list the schema declares. */
-const VARIANT_FIELDS = ['id', 'label', 'path', 'note', 'real', 'mocked', 'omitted', 'recommendation', 'cost']
+const VARIANT_FIELDS = ['id', 'label', 'path', 'note', 'real', 'mocked', 'omitted', 'why', 'recommended', 'cost']
 
 /**
  * Where a comment points inside an artifact.
@@ -161,6 +174,11 @@ const RESULT_SCHEMA = {
     status: { type: 'string', enum: ['pending', 'decided', 'tested', 'cancelled'] },
     roundId: { type: 'string' },
     jobId: { type: 'string' },
+    downgraded: {
+      type: 'boolean',
+      description:
+        'True when a subagent asked for blocking:false and the call was held for the answer instead: the decision is in this result.',
+    },
     recommendation: { type: 'string' },
     verdict: { type: 'string', enum: ['accept', 'revise', 'reject', 'pass', 'fail', 'blocked'] },
     selected: {
@@ -465,6 +483,601 @@ export function registerGuidance(ctx) {
   return systemPrompt.section({ name: GUIDANCE_SECTION, order: GUIDANCE_ORDER, text: GUIDANCE_TEXT })
 }
 
+/** Cap on sessions one history read walks: the conversation plus its subagent descendants. */
+const MAX_HISTORY_SESSIONS = 50
+
+/** Cap on clarity events one session sends, so a very long log stays bounded. */
+const MAX_HISTORY_EVENTS = 2_000
+
+/** Cap on sessions whose folded events are remembered between reads. */
+const MAX_HISTORY_CACHE = 32
+
+/** A session id the route accepts: bounded, and no character a URL or a log path treats specially. */
+const HISTORY_SESSION_ID = /^[A-Za-z0-9._:-]{1,200}$/
+
+/** The tool that collects a background job's result. */
+const JOB_OUTPUT_TOOL = 'job_output'
+
+/**
+ * Folded clarity events per session, keyed by the observation cut they covered.
+ *
+ * The cut is checked on every request — a new event arrives, and the browser
+ * must never read a stale tail — but checking it is cheap: `observeSession`
+ * answers a header, a cursor and a revision without materializing the log, and
+ * only a moved cursor (or a cold log rewritten under a new revision) refolds.
+ * An entry is `{ cursor, revision, events }`, where `events` is the folded
+ * array the route sends — never the observation's own lazy log.
+ */
+const historyCache = new Map()
+
+/**
+ * Register the read-only history route the browser half fetches.
+ *
+ * `sessionQuery` is mounted by dsh-base but is not a required service of this
+ * plugin: a composition without it keeps every other surface and loses only
+ * history. The inject arena owns the registration, so unloading the plugin —
+ * or the service — removes the exact route with it.
+ *
+ * @param {object} ctx - the plugin context.
+ * @returns {void}
+ */
+export function registerHistoryRoute(ctx) {
+  if (ctx === null || typeof ctx !== 'object' || typeof ctx.inject !== 'function') return
+  ctx.inject(['connection', 'sessionQuery'], (arena) => {
+    const { connection, sessionQuery } = arena ?? {}
+    if (connection === null || typeof connection !== 'object') return
+    if (connection.fetch === null || typeof connection.fetch !== 'object') return
+    if (typeof connection.fetch.register !== 'function') return
+    if (sessionQuery === null || typeof sessionQuery !== 'object') return
+    if (typeof sessionQuery.traceSession !== 'function' || typeof sessionQuery.readSession !== 'function') return
+    return connection.fetch.register({
+      path: HISTORY_PATH,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: (request) => readHistory(sessionQuery, request),
+    })
+  })
+}
+
+/**
+ * Answer one history request.
+ *
+ * The request names a conversation; the answer is that conversation followed by
+ * every subagent below it. A historical fork carries `parentSession` but no
+ * `origin`, so it — and its whole subtree — is not part of this conversation's
+ * history: a fork is a different branch of the same work, not a delegate.
+ *
+ * The caller's signal is checked before the trace and around every session read,
+ * and handed to both services: a tab that has moved on must not keep a fifty-
+ * session walk alive, and `observeSession` cancels a cold stat on the same signal.
+ *
+ * @param {object} sessionQuery - the `sessionQuery` service.
+ * @param {Request} request - the exact Fetch request.
+ * @returns {Promise<Response>} the JSON answer; failures are answered, never thrown.
+ */
+async function readHistory(sessionQuery, request) {
+  try {
+    const signal = request.signal
+    if (isHistoryAborted(signal)) return historyAborted()
+    const sessionId = (new URL(request.url).searchParams.get('sessionId') ?? '').trim()
+    if (!HISTORY_SESSION_ID.test(sessionId)) {
+      return historyResponse(400, {
+        error: {
+          code: 'bad-request',
+          message: 'sessionId must be 1-200 characters of A-Z, a-z, 0-9, ".", "_", ":", "-"',
+        },
+      })
+    }
+
+    let trace
+    try {
+      trace = await sessionQuery.traceSession(sessionId, signal)
+    } catch (error) {
+      if (isHistoryAborted(signal)) return historyAborted()
+      return historyFailure(error)
+    }
+    if (isHistoryAborted(signal)) return historyAborted()
+
+    const ids = [sessionId]
+    collectHistoryIds(trace, ids)
+    const sessions = []
+    for (const [index, id] of ids.entries()) {
+      if (isHistoryAborted(signal)) return historyAborted()
+      try {
+        const { header, events } = await historyOf(sessionQuery, id, signal)
+        // The caller stopped waiting while this session was read: answer the
+        // abort instead of walking the rest of the tree nobody will read.
+        if (isHistoryAborted(signal)) return historyAborted()
+        if (header === null) {
+          if (index === 0) {
+            return historyResponse(500, {
+              error: { code: 'history-failed', message: `session ${id} carries no header` },
+            })
+          }
+          continue
+        }
+        sessions.push({
+          sessionId: id,
+          origin: header.origin === 'subagent' ? 'subagent' : 'root',
+          parentSession: header.parentSession ?? null,
+          delegationDepth: header.delegationDepth ?? 0,
+          events,
+        })
+      } catch (error) {
+        if (isHistoryAborted(signal)) return historyAborted()
+        // A subagent whose log is gone or corrupt costs only its own events; the
+        // rest of the conversation is still history the user can browse.
+        if (index === 0) return historyFailure(error)
+      }
+    }
+    return historyResponse(200, { sessions })
+  } catch (error) {
+    if (isHistoryAborted(request.signal)) return historyAborted()
+    return historyFailure(error)
+  }
+}
+
+/**
+ * Whether this request's caller has already gone away.
+ * @param {AbortSignal | undefined} signal - the request's signal.
+ * @returns {boolean} true once it is aborted.
+ */
+function isHistoryAborted(signal) {
+  return signal !== undefined && signal !== null && signal.aborted === true
+}
+
+/**
+ * Collect the subagent descendants of a trace, depth first.
+ *
+ * Only a node whose header says `origin: 'subagent'` is admitted, and only an
+ * admitted node's children are visited. A fork's children are its own branch,
+ * however deep, and never become this conversation's history.
+ *
+ * @param {object} trace - the `traceSession` result.
+ * @param {string[]} ids - the target first, then admitted descendants appended in place.
+ * @returns {void}
+ */
+function collectHistoryIds(trace, ids) {
+  const seen = new Set(ids)
+  const walk = (nodes) => {
+    if (!Array.isArray(nodes)) return
+    for (const node of nodes) {
+      if (ids.length >= MAX_HISTORY_SESSIONS) return
+      const record = node !== null && typeof node === 'object' ? node.session : null
+      const header = record !== null && typeof record === 'object' ? record.header : null
+      if (header === null || typeof header !== 'object' || header.origin !== 'subagent') continue
+      const id = typeof header.id === 'string' ? header.id : ''
+      if (id === '' || seen.has(id)) continue
+      seen.add(id)
+      ids.push(id)
+      walk(node.descendants)
+    }
+  }
+  walk(trace !== null && typeof trace === 'object' ? trace.descendants : undefined)
+}
+
+/**
+ * Read one session and its clarity events, reusing the fold while the cut stands still.
+ *
+ * `observeSession` is the point read: it resolves a live session, or stats one
+ * stored session, without listing the corpus, and its `events` is a lazy getter,
+ * so proving "nothing new" costs a header and a cursor instead of a replayed
+ * log. The fold is cached under that cut's `cursor` and `revision` — the two
+ * things an appended event or a rewritten cold log changes — and the lease is
+ * disposed in `finally`, so the cache never pins the observation behind it.
+ *
+ * A harness without `observeSession` keeps the old `readSession` path; see
+ * {@link historyOfRead}.
+ *
+ * @param {object} sessionQuery - the `sessionQuery` service.
+ * @param {string} sessionId - the session to read.
+ * @param {AbortSignal} [signal] - cancellation for the observation.
+ * @returns {Promise<{header: object | null, events: object[]}>} its header and folded events.
+ */
+async function historyOf(sessionQuery, sessionId, signal) {
+  if (typeof sessionQuery.observeSession !== 'function') return historyOfRead(sessionQuery, sessionId)
+  const observation = await sessionQuery.observeSession(sessionId, { projectionMode: 'none', signal })
+  if (observation === null || typeof observation !== 'object') {
+    throw new Error(`session ${sessionId} could not be read`)
+  }
+  try {
+    const header = observation.header !== null && typeof observation.header === 'object' ? observation.header : null
+    const cursor = typeof observation.cursor === 'number' ? observation.cursor : -1
+    const revision = observation.revision
+    const cached = historyCache.get(sessionId)
+    // A live observation materializes `events` on first read, so the hit is
+    // decided before touching it: an unchanged cut is the whole answer.
+    if (cached !== undefined && cached.cursor === cursor && cached.revision === revision) {
+      return { header, events: cached.events }
+    }
+    const raw = observation.events
+    const events = foldHistory(Array.isArray(raw) ? raw : [])
+    historyCache.set(sessionId, { cursor, revision, events })
+    trimHistoryCache()
+    return { header, events }
+  } finally {
+    const dispose = observation[Symbol.dispose]
+    if (typeof dispose === 'function') dispose.call(observation)
+  }
+}
+
+/**
+ * The `readSession` path, kept for a harness that predates `observeSession`.
+ *
+ * It lists the whole corpus and replays the session on every call, which is
+ * what made one persisted session cost a second on a large store. Nothing new
+ * goes through it; it exists so an older host still answers.
+ *
+ * @param {object} sessionQuery - the `sessionQuery` service.
+ * @param {string} sessionId - the session to read.
+ * @returns {Promise<{header: object | null, events: object[]}>} its header and folded events.
+ */
+async function historyOfRead(sessionQuery, sessionId) {
+  const snapshot = await sessionQuery.readSession(sessionId)
+  if (snapshot === null || typeof snapshot !== 'object') throw new Error(`session ${sessionId} could not be read`)
+  const header = snapshot.session !== null && typeof snapshot.session === 'object' ? snapshot.session : null
+  const raw = Array.isArray(snapshot.events) ? snapshot.events : []
+  const cursor = lastSeqOf(raw)
+  const cached = historyCache.get(sessionId)
+  if (cached !== undefined && cached.cursor === cursor) return { header, events: cached.events }
+  const events = foldHistory(raw)
+  historyCache.set(sessionId, { cursor, revision: undefined, events })
+  trimHistoryCache()
+  return { header, events }
+}
+
+/**
+ * Fold a raw log into the bounded array the route sends.
+ * @param {object[]} raw - the session's raw events.
+ * @returns {object[]} the clarity events, at most `MAX_HISTORY_EVENTS` of the newest.
+ */
+function foldHistory(raw) {
+  const folded = clarityEventsOf(raw)
+  return folded.length > MAX_HISTORY_EVENTS ? folded.slice(folded.length - MAX_HISTORY_EVENTS) : folded
+}
+
+/** Keep the fold cache bounded by forgetting its oldest entries. */
+function trimHistoryCache() {
+  while (historyCache.size > MAX_HISTORY_CACHE) {
+    const oldest = historyCache.keys().next().value
+    if (oldest === undefined) break
+    historyCache.delete(oldest)
+  }
+}
+
+/**
+ * Answer a request whose caller stopped waiting before the read finished.
+ *
+ * 499 is nginx's spelling of "the client closed the request"; the body is for
+ * the log, because the browser is no longer listening for it.
+ *
+ * @returns {Response} the abort answer.
+ */
+function historyAborted() {
+  return historyResponse(499, {
+    error: { code: 'history-aborted', message: 'the request was aborted before history was read' },
+  })
+}
+
+/**
+ * The highest seq in one raw log, or -1 when it has no events.
+ * @param {object[]} events - the raw events.
+ * @returns {number} the watermark.
+ */
+function lastSeqOf(events) {
+  let last = -1
+  for (const event of events) {
+    if (event !== null && typeof event === 'object' && typeof event.seq === 'number' && event.seq > last) {
+      last = event.seq
+    }
+  }
+  return last
+}
+
+/**
+ * Fold one session's raw log into the clarity events the browser half needs.
+ *
+ * Only a clarity `tool/call` and its `tool/result` cross the wire. A pending
+ * result from a background round is the one exception: its fate was recorded as
+ * job events, which the transcript fold does not read, so the settlement is
+ * written back as the final `tool/result` the round would have had if it had
+ * blocked. Every other job event, notice, and `job_output` exchange is read here
+ * only to recover that final, and never sent.
+ *
+ * @param {object[]} events - the session's raw events, in log order.
+ * @returns {object[]} call/result events in ascending seq order.
+ */
+function clarityEventsOf(events) {
+  const calls = new Map()
+  const results = new Map()
+  const settlements = new Map()
+  const jobReads = new Map()
+  const jobResults = new Map()
+  const notices = new Map()
+  const looseNotices = []
+
+  for (const event of events) {
+    if (event === null || typeof event !== 'object') continue
+    const data = event.data
+    if (data === null || typeof data !== 'object') continue
+
+    if (event.type === 'tool/call') {
+      const callId = typeof data.callId === 'string' ? data.callId : ''
+      if (callId === '') continue
+      if (data.name === ROUND_TOOL || data.name === TEST_TOOL) {
+        calls.set(callId, { callId, name: data.name, event })
+      } else if (data.name === JOB_OUTPUT_TOOL) {
+        const args = readJsonObject(data.arguments)
+        const jobId = args !== null && typeof args.job_id === 'string' ? args.job_id : ''
+        if (jobId !== '') jobReads.set(callId, jobId)
+      }
+      continue
+    }
+
+    if (event.type === 'tool/result' && event.surfaceOp === 'append') {
+      const message = data.message
+      if (message === null || typeof message !== 'object') continue
+      const source = message.source
+      const callId = source !== null && typeof source === 'object' && typeof source.callId === 'string' ? source.callId : ''
+      if (callId === '') continue
+      if (calls.has(callId)) {
+        results.set(callId, { event, value: singleTextJson(message.content) })
+        continue
+      }
+      const jobId = jobReads.get(callId)
+      if (jobId !== undefined) {
+        const value = firstJsonObject(resultText(message))
+        if (value !== null) jobResults.set(jobId, value)
+      }
+      continue
+    }
+
+    if (event.type === 'job/settled' && data.kind === 'clarity') {
+      const jobId = typeof data.jobId === 'string' ? data.jobId : ''
+      if (jobId !== '') settlements.set(jobId, event)
+      continue
+    }
+
+    if (event.type === 'user/message' && data.source !== null && typeof data.source === 'object' && data.source.kind === 'tool-jobs') {
+      const text = messageText(data.content)
+      // The notice's own sentence names the round's question; only the result
+      // block carries these two fields, which is how it is told apart.
+      const value = firstJsonObject(text, (candidate) => typeof candidate.roundId === 'string' && typeof candidate.status === 'string')
+      if (value === null) continue
+      const jobId = jobIdOfNotice(text)
+      if (jobId === '') looseNotices.push(value)
+      else notices.set(jobId, value)
+    }
+  }
+
+  const chosen = []
+  let order = 0
+  const push = (seq, event) => {
+    chosen.push({ seq, order, event })
+    order += 1
+  }
+
+  for (const call of calls.values()) {
+    push(seqOf(call.event), call.event)
+    const result = results.get(call.callId)
+    if (result === undefined) continue
+    push(seqOf(result.event), result.event)
+    const final = finalOf(call, result.value, settlements, jobResults, notices, looseNotices)
+    if (final === null) continue
+    push(seqOf(final), final)
+  }
+
+  chosen.sort((left, right) => left.seq - right.seq || left.order - right.order)
+  return chosen.map((entry) => entry.event)
+}
+
+/**
+ * The synthetic final `tool/result` for a pending background round, when one is owed.
+ *
+ * Nothing is invented for a job that was killed, torn down, or settled without a
+ * detail: an unanswered round stays unanswered, and the row the transcript fold
+ * draws from a pending result is simply absent.
+ *
+ * A final rebuilt from the settlement's detail alone carries `partial: true`:
+ * the verdict survived, but the selected variant, the comments and the note were
+ * in a result nobody read back. The missing fields are never filled in — the
+ * record says it is incomplete instead of reading as a whole decision.
+ *
+ * @param {object} call - the clarity call.
+ * @param {object | null} value - the parsed pending result.
+ * @param {Map<string, object>} settlements - jobId → `job/settled`.
+ * @param {Map<string, object>} jobResults - jobId → the collected result.
+ * @param {Map<string, object>} notices - jobId → a result inlined in a tool-jobs notice.
+ * @param {object[]} looseNotices - inlined results whose notice named no job id.
+ * @returns {object | null} the event to append, or null when no final is owed.
+ */
+function finalOf(call, value, settlements, jobResults, notices, looseNotices) {
+  if (value === null || typeof value !== 'object' || value.status !== 'pending') return null
+  const jobId = typeof value.jobId === 'string' ? value.jobId : ''
+  if (jobId === '') return null
+  const settlement = settlements.get(jobId)
+  if (settlement === undefined) return null
+  if (settlement.data.status !== 'completed' || typeof settlement.data.detail !== 'string') return null
+  const roundId = typeof value.roundId === 'string' ? value.roundId : ''
+  if (roundId === '') return null
+
+  let full = jobResults.get(jobId)
+  if (full === undefined) full = notices.get(jobId)
+  if (full === undefined && looseNotices.length > 0) {
+    full = looseNotices.find((candidate) => candidate.roundId === roundId)
+  }
+  if (full !== undefined && (full === null || typeof full !== 'object' || full.roundId !== roundId)) full = undefined
+  const final = full ?? {
+    status: call.name === TEST_TOOL ? 'tested' : 'decided',
+    roundId,
+    verdict: settlement.data.detail,
+    // Only the detail survived. This is the one field this fallback adds: a
+    // reader must be able to tell a rebuilt verdict from a collected result.
+    partial: true,
+  }
+  return {
+    type: 'tool/result',
+    seq: settlement.seq,
+    time: settlement.time,
+    surfaceOp: 'append',
+    data: {
+      message: {
+        source: { callId: call.callId },
+        content: [{ type: 'text', text: JSON.stringify(final) }],
+        isError: false,
+      },
+    },
+  }
+}
+
+/**
+ * Build one JSON error or data response.
+ * @param {number} status - the HTTP status.
+ * @param {object} body - the JSON body.
+ * @returns {Response} the response, never cached.
+ */
+function historyResponse(status, body) {
+  return Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
+}
+
+/**
+ * Answer a session-query failure with the shape the browser already knows.
+ * @param {unknown} error - the rejected read.
+ * @returns {Response} 404 for an unknown session, 500 otherwise.
+ */
+function historyFailure(error) {
+  const code = error !== null && typeof error === 'object' && typeof error.code === 'string' ? error.code : ''
+  const message = error instanceof Error && error.message !== '' ? error.message : String(error)
+  if (code === 'SESSION_QUERY_SESSION_NOT_FOUND') {
+    return historyResponse(404, { error: { code: 'unknown-session', message } })
+  }
+  return historyResponse(500, { error: { code: 'history-failed', message } })
+}
+
+/**
+ * Read one event's seq, or zero when an event carries none.
+ * @param {object} event - the event.
+ * @returns {number} its seq.
+ */
+function seqOf(event) {
+  return typeof event.seq === 'number' ? event.seq : 0
+}
+
+/**
+ * Parse a tool result whose content is exactly one text block.
+ * @param {unknown} content - the message's content array.
+ * @returns {object | null} the parsed object, or null.
+ */
+function singleTextJson(content) {
+  if (!Array.isArray(content) || content.length !== 1) return null
+  const block = content[0]
+  if (block === null || typeof block !== 'object' || block.type !== 'text' || typeof block.text !== 'string') return null
+  return readJsonObject(block.text)
+}
+
+/**
+ * Read the text of a one-block tool result.
+ * @param {object} message - the tool result message.
+ * @returns {string} its text, or '' when it is not a single text block.
+ */
+function resultText(message) {
+  if (!Array.isArray(message.content) || message.content.length !== 1) return ''
+  const block = message.content[0]
+  return block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string' ? block.text : ''
+}
+
+/**
+ * Join every text block of a message.
+ * @param {unknown} content - the message's content array.
+ * @returns {string} the text.
+ */
+function messageText(content) {
+  if (!Array.isArray(content)) return ''
+  let text = ''
+  for (const block of content) {
+    if (block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string') text += block.text
+  }
+  return text
+}
+
+/**
+ * Parse one JSON object, refusing arrays and primitives.
+ * @param {unknown} text - the candidate text.
+ * @returns {object | null} the object, or null.
+ */
+function readJsonObject(text) {
+  if (typeof text !== 'string' || text.trim() === '') return null
+  try {
+    const value = JSON.parse(text)
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Find the first JSON object embedded in text.
+ *
+ * A `job_output` read ends with a status line, and a completion notice carries a
+ * sentence before its inlined result, so the whole text rarely parses. The scan
+ * starts at every `{` rather than only the first, because the notice's own
+ * sentence contains the round's question and a question may hold a brace.
+ *
+ * @param {string} text - the text to scan.
+ * @param {(value: object) => boolean} [accept] - which parsed object counts.
+ * @returns {object | null} the first accepted object, or null.
+ */
+function firstJsonObject(text, accept) {
+  const whole = readJsonObject(text)
+  if (whole !== null && (accept === undefined || accept(whole))) return whole
+  if (typeof text !== 'string') return null
+  for (let start = text.indexOf('{'); start !== -1; start = text.indexOf('{', start + 1)) {
+    const candidate = balancedObject(text, start)
+    if (candidate === null) continue
+    const value = readJsonObject(candidate)
+    if (value !== null && (accept === undefined || accept(value))) return value
+  }
+  return null
+}
+
+/**
+ * Slice one balanced `{…}` object out of text.
+ * @param {string} text - the text.
+ * @param {number} start - index of the opening brace.
+ * @returns {string | null} the slice, or null when the brace never closes.
+ */
+function balancedObject(text, start) {
+  let depth = 0
+  let quoted = false
+  let escaped = false
+  for (let index = start; index < text.length; index += 1) {
+    const character = text[index]
+    if (quoted) {
+      if (escaped) escaped = false
+      else if (character === '\\') escaped = true
+      else if (character === '"') quoted = false
+      continue
+    }
+    if (character === '"') quoted = true
+    else if (character === '{') depth += 1
+    else if (character === '}') {
+      depth -= 1
+      if (depth === 0) return text.slice(start, index + 1)
+    }
+  }
+  return null
+}
+
+/**
+ * The job id a completion notice names, when it names one.
+ * @param {string} text - the notice text.
+ * @returns {string} the id, or ''.
+ */
+function jobIdOfNotice(text) {
+  const match = /background job ([A-Za-z0-9._:-]{1,200})/.exec(text)
+  return match === null ? '' : match[1]
+}
+
 /**
  * Mount the host half.
  * @param {import('@deepseek-ai/cordis').Context} ctx - the plugin context.
@@ -473,6 +1086,11 @@ export function apply(ctx) {
   const store = new RoundStore()
   ctx.effect(() => registerApi(ctx, store), 'collaborative-clarity api')
   ctx.effect(() => registerGuidance(ctx), 'collaborative-clarity guidance')
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => registerHistoryRoute(ctx), 'collaborative-clarity history')
+  } else {
+    registerHistoryRoute(ctx)
+  }
   ctx.effect(() => {
     const disposeRound = ctx.tools.register(decisionTool(store, ctx))
     const disposeTest = ctx.tools.register(testTool(store, ctx))
@@ -494,9 +1112,9 @@ export function decisionTool(store, ctx) {
     name: ROUND_TOOL,
     description: [
       'Open a decision round in the user\'s right Sidebar and wait for their decision.',
-      'One decision, one or two variants. Each variant carries its own advice: `recommendation` is the one sentence that argues for it, `cost` is what taking it costs. Exactly one variant is recommended — that is the round\'s recommendation, and it lives on the card it argues for.',
+      'One decision, one or two variants. Each variant carries its own advice: `why` is the one sentence that argues for it, `cost` is what taking it costs. Every variant has its own why, and exactly one variant sets `recommended: true` — that variant is the round\'s recommendation, and its why is shown inside its card.',
       'Each variant names one file: `.html` renders as a document, Markdown as prose, any other text file as numbered source whose lines can be annotated. Keep it self-contained — no network, no external assets, no build; show final copy, mock only the change and its immediate context, and design at 360px first. The file is the record, so it can be edited and reopened without resending it.',
-      'By default the call blocks until the user accepts, requests a revision, rejects, or cancels. With `blocking: false` it returns { status: "pending", roundId, jobId, recommendation } at once and the decision arrives as a background job; collect it with `job_output` (and the job settles when the user decides). Use blocking for core design, non-blocking for a UI choice the backend does not depend on.',
+      'By default the call blocks until the user accepts, requests a revision, rejects, or cancels. With `blocking: false` it returns { status: "pending", roundId, jobId, recommendation } at once and the decision arrives as a background job; collect it with `job_output` (and the job settles when the user decides). Use blocking for core design, non-blocking for a UI choice the backend does not depend on. A subagent\'s background round is held until the user answers because the job would be cancelled if the subagent is disposed first; the result carries `downgraded: true`. For a genuinely background round, open it from the root conversation.',
       'The blocking result is structured: { status, roundId, verdict, comments, note } — `reason` instead of `verdict` on a cancel, and `selected` only when the verdict is accept or revise, naming the variant it acts on.',
       'In this mode, do not use ask_user_question for the decision: the round is the question.',
       'If the user requests a revision, open a new round with the changed artifact; never silently rewrite the accepted one.',
@@ -515,7 +1133,7 @@ export function decisionTool(store, ctx) {
         blocking: {
           type: 'boolean',
           description:
-            'Default true: the call waits for the decision. False returns { status: "pending", jobId } immediately; the round becomes a background job that settles when the user decides, and `job_output` collects the decision.',
+            'Default true: the call waits for the decision. False returns { status: "pending", jobId } immediately; the round becomes a background job that settles when the user decides, and `job_output` collects the decision. In a subagent the background round is held until the user answers — the job would be cancelled if the subagent is disposed first — and the result carries `downgraded: true`.',
         },
       },
       required: ['decision', 'variants'],
@@ -526,25 +1144,27 @@ export function decisionTool(store, ctx) {
     },
     async execute(args, exec) {
       refuseUnknown(args ?? {}, ['decision', 'context', 'variants', 'blocking'], 'arguments')
-      const sessionId = sessionOf(exec)
+      const session = sessionInfoOf(ctx, exec)
       const variants = await normaliseVariants(args.variants, workingDirectoryOf(ctx, exec))
-      // The recommendation lives on the card it argues for, so the round is the
-      // set of variants and nothing else: no second copy to drift out of sync.
-      const recommended = variants.filter((variant) => variant.recommendation !== '')
-      if (recommended.length !== 1) {
-        throw new Error(
-          `exactly one variant carries a recommendation; ${recommended.length === 0 ? 'none does' : `${recommended.length} do`}`,
-        )
-      }
+      // Every variant carries its own why; exactly one sets `recommended: true`, and
+      // that flag is the round's recommendation. normaliseVariants already refused any
+      // other count, so the seat is not ambiguous here.
+      const recommended = variants.filter((variant) => variant.recommended === true)
       if (args.blocking !== undefined && typeof args.blocking !== 'boolean') {
         throw new Error('blocking must be a boolean')
       }
-      // Fail before publishing a round the browser would show and nobody could collect.
-      if (args.blocking === false) jobsOf(ctx)
+      // The plugin deliberately does not register a job for a subagent: the job
+      // would be cancelled when the subagent is disposed. Its `blocking:false`
+      // is held for the answer instead, so only a session that can really
+      // background the round needs the jobs service. Fail before publishing a
+      // round nobody could collect.
+      const background = args.blocking === false && !isSubagentSession(session)
+      if (background) jobsOf(ctx)
       const round = {
         id: `clarity-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`,
         kind: 'decision',
-        sessionId,
+        sessionId: session.id,
+        session,
         decision: requireString(args.decision, 'decision', 500),
         context: args.context === undefined ? '' : requireString(args.context, 'context', 3_000),
         variants,
@@ -552,7 +1172,7 @@ export function decisionTool(store, ctx) {
         createdAt: Date.now(),
       }
       store.open(round)
-      if (args.blocking === false) {
+      if (background) {
         const jobId = startRoundJob(ctx, store, round, exec)
         return {
           status: 'pending',
@@ -561,7 +1181,11 @@ export function decisionTool(store, ctx) {
           recommendation: recommended[0].id,
         }
       }
-      return await store.wait(round.id, exec.signal)
+      const result = await store.wait(round.id, exec.signal)
+      // A subagent asked for a round the plugin does not put in the background
+      // (the job would die with the subagent): the answer is the result, and the
+      // result says how it was held.
+      return args.blocking === false ? { ...result, downgraded: true } : result
     },
   }
 }
@@ -710,7 +1334,7 @@ export function testTool(store, ctx = { get: () => undefined }) {
     },
     async execute(args, exec) {
       refuseUnknown(args ?? {}, ['candidate', 'prepared', 'runThis', 'scenario'], 'arguments')
-      const sessionId = sessionOf(exec)
+      const session = sessionInfoOf(ctx, exec)
       const candidate = requireString(args.candidate, 'candidate', 200)
       const prepared = args.prepared
       if (prepared === null || typeof prepared !== 'object') throw new Error('prepared is required')
@@ -735,7 +1359,8 @@ export function testTool(store, ctx = { get: () => undefined }) {
       const round = {
         id: `clarity-test-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`,
         kind: 'test',
-        sessionId,
+        sessionId: session.id,
+        session,
         decision: `Real test: ${candidate}`,
         candidate,
         prepared: {
@@ -767,6 +1392,135 @@ function sessionOf(exec) {
 }
 
 /**
+ * What a round knows about the conversation that opened it.
+ *
+ * The live agent's header is the freshest copy. The session service answers
+ * when the execution carries none, and it is the only source for an ancestor's
+ * header. Both may be absent — a bare execution face, an older harness — and a
+ * round still opens; it simply has no lineage.
+ *
+ * @param {object} ctx - the plugin context.
+ * @param {object} exec - the tool execution, for its owning agent.
+ * @returns {{id: string, parentSession: string | null, origin: string, delegationDepth: number, lineage: string[]}} the session.
+ */
+function sessionInfoOf(ctx, exec) {
+  const id = sessionOf(exec)
+  const header = headerOf(ctx, exec)
+  const origin = isSubagentHeader(header) ? 'subagent' : 'root'
+  const parentSession =
+    header !== null && typeof header.parentSession === 'string' && header.parentSession !== ''
+      ? header.parentSession
+      : null
+  const delegationDepth =
+    header !== null && typeof header.delegationDepth === 'number' ? header.delegationDepth : 0
+  return {
+    id,
+    parentSession,
+    origin,
+    delegationDepth,
+    lineage: origin === 'subagent' ? ancestorsOf(ctx, parentSession) : [],
+  }
+}
+
+/**
+ * Whether a session is a subagent's: its header classifies it, or its depth does.
+ * @param {{origin: string, delegationDepth: number}} session - the session metadata.
+ * @returns {boolean} true for a subagent.
+ */
+function isSubagentSession(session) {
+  return session.origin === 'subagent' || session.delegationDepth > 0
+}
+
+/**
+ * Whether a header classifies its session as a subagent's.
+ * @param {object | null} header - the session header, when one was read.
+ * @returns {boolean} true for a subagent.
+ */
+function isSubagentHeader(header) {
+  if (header === null) return false
+  return (
+    header.origin === 'subagent' ||
+    (typeof header.delegationDepth === 'number' && header.delegationDepth > 0)
+  )
+}
+
+/**
+ * The live session header, else the session service's copy, else null.
+ * @param {object} ctx - the plugin context.
+ * @param {object} exec - the tool execution.
+ * @returns {object | null} the header.
+ */
+function headerOf(ctx, exec) {
+  try {
+    const runtime = exec?.agent?.session?.header
+    if (runtime !== null && typeof runtime === 'object') return runtime
+  } catch {
+    // The live session is unreadable; the service below is the fallback.
+  }
+  return headerById(ctx, exec?.agent?.id)
+}
+
+/**
+ * One session's header from the session service, or null where there is none.
+ * @param {object} ctx - the plugin context.
+ * @param {string | undefined} id - the session id.
+ * @returns {object | null} the header.
+ */
+function headerById(ctx, id) {
+  try {
+    const session = ctx?.get?.('sessions')?.get?.(id)
+    const header = session?.header
+    return header !== null && typeof header === 'object' ? header : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * A subagent's ancestors, root-first.
+ *
+ * The walk starts at the child's parent and climbs by `parentSession`, and it
+ * continues only through genuine subagents. A historical fork keeps a
+ * `parentSession` but carries no `origin`: it is the end of the lineage, not a
+ * reason to walk into the fork's source. An ancestor whose header is unavailable
+ * stays in the list — its id came from the descendant's own header — and ends
+ * the walk too.
+ * @param {object} ctx - the plugin context.
+ * @param {string | null} parentSession - the child's direct parent.
+ * @returns {string[]} the ancestors, root first.
+ */
+function ancestorsOf(ctx, parentSession) {
+  const lineage = []
+  const seen = new Set()
+  let id = parentSession
+  while (typeof id === 'string' && id !== '' && !seen.has(id)) {
+    seen.add(id)
+    lineage.push(id)
+    const header = headerById(ctx, id)
+    if (header === null || header.origin !== 'subagent') break
+    id = typeof header.parentSession === 'string' ? header.parentSession : null
+  }
+  return lineage.reverse()
+}
+
+/**
+ * Whether a round belongs to a conversation: its own, or one of its ancestors'.
+ *
+ * A subagent's round is answerable from the root conversation's tab, where the
+ * user actually is; the round id alone still names the round on `/decide`.
+ * @param {object} round - the round.
+ * @param {string} sessionId - the conversation asking.
+ * @returns {boolean} true when the conversation may see the round.
+ */
+export function belongsTo(round, sessionId) {
+  if (round === null || typeof round !== 'object') return false
+  if (typeof sessionId !== 'string' || sessionId === '') return false
+  if (round.sessionId === sessionId) return true
+  const lineage = round.session !== null && typeof round.session === 'object' ? round.session.lineage : null
+  return Array.isArray(lineage) && lineage.includes(sessionId)
+}
+
+/**
  * Validate and copy the variants, rendering each one's artifact file.
  * @param {unknown} value - the model's variant array.
  * @param {string} cwd - directory for relative artifact paths.
@@ -794,10 +1548,16 @@ export async function normaliseVariants(value, cwd = process.cwd()) {
       real: normaliseStrings(variant.real, `variants[${index}].real`, 500, 0),
       mocked: normaliseStrings(variant.mocked, `variants[${index}].mocked`, 500, 0),
       omitted: normaliseStrings(variant.omitted, `variants[${index}].omitted`, 500, 0),
-      recommendation:
-        variant.recommendation === undefined ? '' : requireString(variant.recommendation, `variants[${index}].recommendation`, 1_000),
+      why: requireString(variant.why, `variants[${index}].why`, 1_000),
+      recommended: normaliseRecommended(variant.recommended, `variants[${index}].recommended`),
       cost: normaliseStrings(variant.cost, `variants[${index}].cost`, 1_000, 0),
     })
+  }
+  const recommended = variants.filter((variant) => variant.recommended === true)
+  if (recommended.length !== 1) {
+    throw new Error(
+      `exactly one variant must set recommended:true; ${recommended.length === 0 ? 'none does' : `${recommended.length} do`}`,
+    )
   }
   return variants
 }
@@ -866,6 +1626,18 @@ function normaliseStrings(value, name, maxLength, minItems) {
 }
 
 /**
+ * Validate a variant's `recommended` flag.
+ * @param {unknown} value - the candidate flag, absent when the variant is not the recommendation.
+ * @param {string} name - diagnostic name.
+ * @returns {boolean} the flag, false when absent.
+ */
+function normaliseRecommended(value, name) {
+  if (value === undefined) return false
+  if (typeof value !== 'boolean') throw new Error(`${name} must be a boolean`)
+  return value
+}
+
+/**
  * Refuse a field the schema does not declare.
  *
  * The registry hands the model's arguments over unvalidated, so a misspelled or
@@ -924,7 +1696,7 @@ export function registerApi(ctx, store) {
           const sessionId = url.searchParams.get('sessionId') ?? ''
           const rounds = store
             .openRounds()
-            .filter((round) => sessionId === '' || round.sessionId === sessionId)
+            .filter((round) => sessionId === '' || belongsTo(round, sessionId))
           sendJson(res, 200, { rounds })
           return
         }
