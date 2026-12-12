@@ -1,5 +1,57 @@
 # Changelog
 
+## Unreleased
+
+A subagent's round now reaches the user, and a settled round survives the conversation that opened
+it.
+
+- A round carries its opener's session and a root-first lineage. `GET /rounds?sessionId=` serves the
+  requested conversation **and its subagent descendants**, so a subagent's open round appears in the
+  delegating conversation's Clarity tab; `/decide` still names only the round id. A fork keeps a
+  `parentSession` but no `origin`, so it ends the lineage instead of joining it.
+- A subagent's `blocking: false` is held until the user answers and the result carries
+  `downgraded: true`; no jobs service is needed for that path. The constraint is the job lifecycle,
+  not capability: a job is cancelled when its owner is disposed, so a subagent's background round
+  could lose its job with the subagent. A root conversation's `blocking: false` keeps the old
+  job path unchanged.
+- A fenced `GET /api/clarity.history` — registered through `ctx.connection.fetch.register`, outside
+  `/clarity/api` — reads the persisted log of the conversation and its subagent descendants and
+  answers with clarity `tool/call` and `tool/result` events only. `connection` and `sessionQuery`
+  are optional; missing either means no route, not a broken plugin.
+- A non-blocking round enters history: the host synthesizes the final `tool/result` its log never
+  wrote, from the job's settlement, the collected `job_output`, or an inlined tool-jobs notice; a
+  killed or detail-less job draws no final. A final rebuilt from the settlement's detail alone
+  carries `partial: true`; the record, its transcript row, the overview and both exports say the
+  selected variant and comments may be missing instead of drawing a bare verdict as a whole
+  decision. The flag is the only field added — no `selected`, comment or note is invented.
+- The tab folds the history route's answer through the same `decisionNode` definition the
+  transcript uses (`historyFold`), merges **four** sources with the priority
+  **log > history > stand-in**, numbers rounds by `openedAt` so settling never renumbers the strip,
+  and marks a record from a subagent's session with `From a subagent`. The fetch is
+  document-relative, lives in an effect rather than render, and a missing route or 404 falls back to
+  an empty history.
+- **Performance:** the history route reads one session with `sessionQuery.observeSession`
+  (`projectionMode: 'none'`) instead of `readSession`. The old path listed the whole corpus and
+  replayed the log for every session it answered — measured on this machine at 1.1–1.6s per
+  persisted session over a 1226-session store, 25.9s for a 15-session conversation and 87–93s for
+  40. The observation is a point read whose `events` is a lazy getter, so the fold is reused while
+  its `cursor` and `revision` stand still (a 32-entry cache) and the log is never materialized for
+  an unchanged cut; `readSession` remains only as the fallback for a harness without
+  `observeSession`. The caller's signal now reaches `traceSession` and the observation, and an
+  aborted request answers `499 history-aborted` instead of walking a tree whose reader has gone.
+  In the tab the read runs on mount and on SSE `open` / `decided` / `tested` — never on `round` —
+  behind a 250ms trailing debounce and a single in-flight read, and a pending first read shows
+  `Reading round…` rather than an empty tab. Built; a real-tab measurement is still owed.
+- **Breaking:** variants use `why` + `recommended`; the `recommendation` string is retired. Every
+  variant carries its own `why` (one non-empty sentence, 1–1000 characters), `recommended` is a
+  boolean, and exactly one variant must set it `true` — that variant is the round's recommendation.
+  `clarity_round` refuses the retired `recommendation` field rather than dropping it, per the
+  arguments-are-refused rule. Old session logs still render: a stored `recommendation` reads back as
+  that variant's `why` with `recommended: true`, so the record, the transcript row and the tab's
+  history draw it without a rewrite. The exports are unaffected — they name the chosen variant, not
+  the advice.
+- Tests: eight files, **184 tests**, green at this commit (`pnpm verify`, `pnpm check`).
+
 ## 0.6.0 — 2026-11-25
 
 The tab remembers what was decided. Round 0030 made a conversation's history a projection of its

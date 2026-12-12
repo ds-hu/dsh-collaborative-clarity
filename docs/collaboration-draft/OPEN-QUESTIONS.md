@@ -128,6 +128,22 @@ single-user interaction is proven.
 
 **Blocks:** no.
 
+## Q10 — Does a decided round get archived into the repository?
+
+**Recommendation:** yes, as a commit-ready export written when the round settles:
+`record.json` is canonical, `record.md` and `annotations.jsonl` are views rebuildable from it, and
+`ledger.jsonl` is an append-only index. The session log stays the history source — the tab never
+reads the archive, and no `/clarity/api` route returns it. See
+[07-decision-archive.md](07-decision-archive.md).
+
+**Open:** the root (`docs/collaboration/rounds` per [05](05-draft-integrity.md), or the existing
+`docs/collaboration-draft/rounds`), whether to implement it now, and the schema version.
+
+**If not:** a clone of the repository carries the ledger's index but not the evidence behind it, and
+every decided round lives only in a session log that the next machine does not have.
+
+**Blocks:** no; it is a new write path and needs its own round.
+
 ---
 
 **The two that block the first prototype:** Q2 (scope) and Q3 (embed vs delegate). The

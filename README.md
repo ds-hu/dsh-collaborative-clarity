@@ -12,7 +12,7 @@
 **Work with the agent inside a right-sidebar tab: instead of a hundred lines of plan, you get the
 demo and the reasoning in front of you.**
 
-![The Clarity tab: two variants side by side, each card carrying its own recommendation and cost](docs/README_image.png)
+![The Clarity tab: two variants side by side, each card carrying its own reason, and exactly one marked recommended](docs/README_image.png)
 
 ## What goes wrong when you vibe code
 
@@ -58,6 +58,12 @@ used it first — on the real build, with their own eyes, before the user does.
 5. **The tab keeps the conversation's decisions.** A numbered strip above the round walks back
    through them, and 总览 at its end reads the whole design process — copyable as Markdown, or one
    self-contained HTML page to send on.
+
+A round opened by a subagent is attributed to the conversation that delegated it, so it appears in
+that conversation's Clarity tab and in its history. A subagent's `blocking: false` round is held
+until you answer — its background job would be cancelled when the subagent is disposed — and the
+result says `downgraded: true`. After a restart or a page refresh, a conversation's settled rounds
+are read back from its persisted session, subagent rounds included.
 
 ## `clarity_test`: a real test before it ships
 

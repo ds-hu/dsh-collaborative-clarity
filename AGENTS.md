@@ -8,12 +8,12 @@ the rules that must not drift, and the loop for changing them.
 
 | Path | What it is |
 | --- | --- |
-| [index.js](index.js) | Host half: the two tools, the round store, `/clarity/api`, the wait, the guidance section |
-| [client.js](client.js) | Browser half: the `Clarity` tab, the artifact iframe and its bridge, the session-row mark, the decision row in the transcript |
+| [index.js](index.js) | Host half: the two tools, the round store, `/clarity/api`, the fenced history route, the wait, the guidance section |
+| [client.js](client.js) | Browser half: the `Clarity` tab, the artifact iframe and its bridge, the session-row mark, the decision row in the transcript, the history fold |
 | [artifacts.js](artifacts.js) | Renders a variant file by extension: document, prose, or numbered source |
 | [cordis.patch.yml](cordis.patch.yml) | The one Loader row this package contributes |
 | [locale/](locale/) | Plugins-panel title and description |
-| [tests/](tests/) | Seven files, one per surface; [scripts/run-tests.mjs](scripts/run-tests.mjs) runs them all |
+| [tests/](tests/) | Eight files, one per surface — [history.test.mjs](tests/history.test.mjs) guards the fenced history route; [scripts/run-tests.mjs](scripts/run-tests.mjs) runs them all |
 | [docs/collaboration-draft/](docs/collaboration-draft/) | The design, the vocabulary, the ledger, and every round record |
 
 There is no build step. `index.js`, `client.js` and `artifacts.js` are the shipped files.
@@ -48,7 +48,11 @@ the obstacle.
    Markdown is parsed with `html: false`, and an image becomes a link to its source.
 4. **`/clarity/api` sits outside the auth fence.** That is why the browser half can call it at
    all. Never add a route there that takes a filesystem path, spawns anything, or answers about
-   a conversation the caller is not in.
+   a conversation the caller is not in. It may serve the **open-round summaries** of the requested
+   conversation and its subagent descendants, because the root tab is where a child's waiting
+   round is answered. Settled records and history do not travel that way: they are read through
+   the fenced `/api/clarity.history`, which carries events rather than record content, and
+   `/clarity/api` grows no history route, no record body, and no file path.
 5. **Arguments are refused, not dropped.** The registry hands arguments over unvalidated;
    `refuseUnknown` is where the schema is enforced. A retired field must fail loudly, not be
    ignored — that is how `warmStart` and `coldBuild` were removed.
@@ -64,34 +68,64 @@ the obstacle.
    unreadable, or the other kind's verb) draws no row and leaves the tool row where it was. A
    screenshot is a file name with its path in the title, opened through the chat's `openFile`; the
    row never builds a URL or a filesystem read of its own. The tab's history is this same
-   projection read back — `recordsFromChat` over the session's chat snapshot — so a settled round
-   is never stored a second time in order to be browsed; the host's copy of a round it has just
-   settled stands in only until the log lands (`mergeRecords`: the log wins a duplicate). A bridge
-   that stands in for the log must reuse the fold's **selection rule**, not only its shape: a stand-in
-   for a cancelled round looked right for one session, then vanished on reload and shifted every `#N`
-   after it (round 0035's review).
+   projection read back in two places: `recordsFromChat` over the session's chat snapshot, and
+   `historyFold` over the fenced history route's answer — the conversation's persisted log plus its
+   subagent descendants' — folding the same `tool/call` and `tool/result` events through the same
+   definition. A settled round is never stored a second time in order to be browsed. `mergeRecords`
+   keeps one record per round with the priority **log > history > stand-in**: the host's copy of a
+   round it has just settled stands in only until either read lands. The transcript registration is
+   unchanged, and a non-blocking decision still draws no transcript row; it reaches history as the
+   final `tool/result` the host synthesizes under the same call id, so the same fold draws it. A
+   final the host can only rebuild from the settlement's detail carries `partial: true`; the record
+   and both exports say what is missing instead of reading an incomplete verdict as a whole
+   decision. A bridge that stands in for the log must reuse the fold's **selection rule**, not only
+   its shape: a stand-in for a cancelled round looked right for one session, then vanished on
+   reload and shifted every `#N` after it (round 0035's review). Records are ordered by `openedAt` —
+   the time the round's `tool/call` happened, not when it settled — so a round keeps its strip
+   number when it settles and a subagent's early round is not renumbered behind a later root one.
    `tests/client.test.mjs` folds events through the definition and asserts both halves; removing
    either verb list reddens it.
 
 ## The host half
 
-- **Tools.** `clarity_round` (one decision, one or two variant files, a recommendation, at least
-  one foreclosure) and `clarity_test` (candidate, the prepared build, an optional command to
-  copy, a 3–7 step scenario). Both block by default; `blocking: false` registers the round with
-  `ctx.jobs` and returns `{ status: "pending", roundId, jobId, recommendation }`. Without
-  `@deepseek-ai/dsh-tool-jobs` in the profile, `ctx.jobs` is absent and a non-blocking request is
-  refused before any round is published.
+- **Tools.** `clarity_round` (one decision, one or two variant files, every variant's own `why` and
+  exactly one `recommended: true`; what a variant gives up is carried by its `cost` and `omitted`
+  rows, not by a round-level field) and `clarity_test` (candidate, the
+  prepared build, an optional command to copy, a 3–7 step scenario). Both block by default; in the
+  root conversation `blocking: false` registers the round with `ctx.jobs` and returns
+  `{ status: "pending", roundId, jobId, recommendation }`. Without `@deepseek-ai/dsh-tool-jobs` in
+  the profile, `ctx.jobs` is absent and a non-blocking request there is refused before any round is
+  published. A **subagent's** `blocking: false` does not take that path: no job is registered, the
+  call is held to the user's answer like a blocking one, the result carries `downgraded: true`, and
+  no jobs service is needed. Not because a subagent could not own a job — it can — but because a
+  job is cancelled when its owner is disposed, and a subagent disposed before the user answers
+  would cancel the waiting round's job with it.
 - **Routes.** `GET /rounds`, `GET /round`, `POST /decide`, `POST /test`, `GET /events` (SSE),
   `GET /health`. Everything is under `API_PREFIX = '/clarity/api'`; the router slices that prefix
   and dispatches on the remainder. A round is created by the tool, never by the browser, so there
-  is no write route that publishes one.
-- **The store.** Rounds are keyed by the session ID the tools already carry, and the Map never
-  evicts — but `GET /rounds` serves only the `open` ones. A settled round stays in memory as the
-  host's copy, reachable through `GET /round?id=` until the process ends; it is not the record.
-  The browser keeps no round id of its own: which round is on screen is the tab's own navigation
-  (`navigation.params.roundId`; absent means the latest), settled rounds are read from the session
-  log (invariant 7), and the host's copy is asked for once only when the cursor names a round the
-  log has not landed yet.
+  is no write route that publishes one. A second route sits outside that prefix and outside that
+  fence: `GET /api/clarity.history`, registered through `ctx.connection.fetch.register` with
+  `methods: ['GET']` (owner Peer only). It injects `connection` and `sessionQuery` as optional
+  services, and a composition missing either simply has no history route — the rest of the plugin
+  is unaffected. It takes a `sessionId`, never a path, and answers with clarity events, never with
+  a record or a file name. Each session is read through `sessionQuery.observeSession`
+  (`projectionMode: 'none'`) — a point read whose `events` is a lazy getter — and the fold is cached
+  under that cut's `cursor` and `revision` (32 entries), so an unchanged cut answers without
+  materializing the log or refolding it; `readSession` survives only as the fallback for a harness
+  without `observeSession`. The caller's signal reaches `traceSession` and the observation, and an
+  aborted request answers `499 history-aborted` instead of walking a tree nobody will read.
+- **The store.** Rounds are keyed by the session ID the tools already carry, and each round also
+  carries the opener's `session` record — `id`, `parentSession`, `origin`, `delegationDepth`, and a
+  root-first `lineage` for a subagent. The Map never evicts — but `GET /rounds` serves only the
+  `open` ones, and `GET /rounds?sessionId=` serves the open rounds of the requested conversation
+  **and its subagent descendants**: a round belongs to its own session and to every ancestor in its
+  lineage. `POST /decide` still names only the round id, because the tab the user answers from may
+  be the root one. A settled round stays in memory as the host's copy, reachable through
+  `GET /round?id=` until the process ends; it is not the record. The browser keeps no round id of
+  its own: which round is on screen is the tab's own navigation (`navigation.params.roundId`;
+  absent means the latest), settled rounds are read from the session log — and, since round 0036,
+  from the fenced history route too (invariant 7) — and the host's copy is asked for once only when
+  the cursor names a round neither read has landed yet.
 - **The prompt section.** `clarity:guidance` at order `2950`, inside the tool-section region. It
   carries the rules and not the mechanism: when to open a round, when the evidence is a test gate,
   and that prose derived from a draft is re-read and reconciled with the repository's other
@@ -109,22 +143,40 @@ the obstacle.
   binding lands after the body mounts (the first real gate caught exactly that: a snapshot captured
   once left the tab empty). A **hit** is cached and a **miss is not** — a remembered miss made every
   retry reopen the same "not yet" answer — and while it resolves to `null` the panel re-arms a
-  bounded 250ms × 8 and then shows an honest empty tab. Every render is derived from three sources
-  into one cursor: the host's open rounds, the log's records, and the host's stand-ins. `sent`,
-  `knownRound` and the "nothing open, go back for the old one" branch are gone; a decision sent
-  from the tab turns the round into its record from the round and the result already in hand, with
-  no second fetch. A change in the chat re-reads the snapshot and never reaches the network — only
-  an SSE event does (`roundFeed`). The cursor moves when a round opens, and when a strip cell is
-  pressed — see the next bullet.
+  bounded 250ms × 8 and then shows an honest empty tab. Every render is derived from **four sources**
+  into one cursor: the host's open rounds, the log's records, the history route's records, and the
+  host's stand-ins. `mergeRecords` keeps one record per round with the priority
+  **log > history > stand-in**. The history route is fetched by the browser itself,
+  document-relative (`api/clarity.history?sessionId=…` with no leading slash), never through the
+  `connection` service; a missing route, a 404 or a malformed body falls back to an empty history
+  instead of an error, and any other failure costs the history, not the panel. That read lives in
+  an effect keyed by the session — never in render, which would fire once per keystroke in the
+  compose box. It runs at once on mount, and afterwards only when `historyFeed` fires — SSE `open`,
+  `decided` and `tested`, **never** `round`, because a round opening writes nothing to the log;
+  those triggers are a 250ms trailing debounce behind one in-flight read (a burst is one read, a
+  trigger during it is remembered once, and only the newest answer may paint), and unmount or a
+  session change aborts the request. While the first read is pending the tab says
+  `Reading round…` rather than claiming no round is open; only an answered, genuinely empty history
+  reaches the empty state. `sent`, `knownRound` and the "nothing open,
+  go back for the old one" branch are gone; a decision sent from the tab turns the round into its
+  record from the round and the result already in hand, with no second fetch. A change in the chat
+  re-reads the snapshot and never reaches the network — only an SSE event does (`roundFeed`). A
+  record from a subagent's session carries `fromSubagent: session.origin === 'subagent'` and says so
+  in its header; a non-blocking round's final `tool/result` is synthesized by the host and handed to
+  the same `historyFold`. A fallback final carries `partial: true` when only the settlement's
+  verdict survived, and every surface that reads the record says so rather than drawing the bare
+  verdict as a whole decision. The cursor moves when a round opens, and when a strip cell is pressed —
+  see the next bullet.
 - **The strip and the overview.** `Strip` draws every round of the conversation above the round on
-  screen: numbered chronologically over the log's records and the host's open rounds together
-  (`entriesOf`), waiting first then newest settled (`stripOrder`), each cell the round's own
-  question truncated by `cellLabel` — a summary written here would be a second description to
-  drift. A cell calls the `navigate` prop, which is `openRound`, so the cursor stays the tab's
-  navigation. 「总览」 is pinned outside the scrolling strip and switches `view` to `Overview`: the
-  same rounds with verdicts, chosen variants, comments and notes, plus `markdownOf` (clipboard) and
-  `reportHtmlOf` (a self-contained download that escapes everything). Nothing in the overview
-  stores anything: it is the same projection, read at a different scale.
+  screen: numbered chronologically over the merged records and the host's open rounds together
+  (`entriesOf`), each placed by `openedAt` so settling never renumbers it, waiting first then newest
+  settled (`stripOrder`), each cell the round's own question truncated by `cellLabel` — a summary
+  written here would be a second description to drift. A cell calls the `navigate` prop, which is
+  `openRound`, so the cursor stays the tab's navigation. 「总览」 is pinned outside the scrolling
+  strip and switches `view` to `Overview`: the same rounds with verdicts, chosen variants, comments
+  and notes, plus `markdownOf` (clipboard) and `reportHtmlOf` (a self-contained download that
+  escapes everything). Nothing in the overview stores anything: it is the same projection, read at
+  a different scale.
 - **Attention.** While a round waits, the session row gets a runtime `pendingInteraction` of
   kind `question`, which is what draws the shared warning dot and the trailing `Answer` label.
   It is not a custom pill.
@@ -188,7 +240,8 @@ pnpm check      # node --check on the three shipped files
 
 Each test file runs in its own Node process with inherited stdio. `node --test` is avoided
 because this sandbox denies the child process it spawns. Client tests run `client.js` in a `vm`
-with fake React runtimes rather than a DOM.
+with fake React runtimes rather than a DOM. Eight files cover eight surfaces; today's green run is
+**184 tests, 8/8 files** — a count, not a promise, so read the run rather than this sentence.
 
 A contract test that guards a rule should be shown to fail against the violation it guards, and
 the violation reverted byte-exact.
@@ -212,6 +265,10 @@ Every round that changed this plugin has a record under
 the fidelity map, the outcome, and the verification. [LEDGER.md](docs/collaboration-draft/LEDGER.md)
 indexes them and carries the state of each claim. Rejected variants and superseded rounds stay —
 a decision without its alternative is folklore.
+
+The latest is [round 0036](docs/collaboration-draft/rounds/0036-subagent-round-history/round.md):
+a subagent's round is attributed to its ancestors, served by the fenced history route, and folded
+into the root conversation's tab.
 
 Open work is not tracked in this file. A gap that a decision produced is written down in that
 decision's round record — what is built but not yet tested, what a rejected variant would have cost,

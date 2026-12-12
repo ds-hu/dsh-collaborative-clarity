@@ -32,10 +32,13 @@ directly. The client imports only `react` from the browser module table. That av
 duplicate-module problem a `link:` install would create if the plugin pulled its own copy
 of a harness package.
 
-Since 0.3.0 a round can also be a job: `blocking: false` registers it in `ctx.jobs` — read
-through `ctx.get`, so a profile without the jobs service still takes the blocking path — and
-returns a job id instead of waiting. The gate gained the matching surface, screenshots, in
-[round 0008](rounds/0008-test-screenshots/round.md).
+Since 0.3.0 a round can also be a job: in the root conversation `blocking: false` registers it in
+`ctx.jobs` — read through `ctx.get`, so a profile without the jobs service refuses that request
+instead of publishing a round nobody could collect — and returns a job id instead of waiting. A
+subagent's `blocking: false` does not take that path: it is held for the answer and its result
+carries `downgraded: true`, because the job would be cancelled when the subagent is disposed
+([round 0036](rounds/0036-subagent-round-history/round.md)). The gate gained the matching surface,
+screenshots, in [round 0008](rounds/0008-test-screenshots/round.md).
 
 ## The flow
 
@@ -214,7 +217,9 @@ These are gaps against the specification, not hidden features:
   navigation names, else the newest open one; a strip above it lists every round, numbered in the
   order they happened and with whoever is waiting in front, and each cell moves the cursor there
   ([rounds 0031–0035](rounds/0035-history-ui/round.md)). Settled rounds are read from the session
-  log ([round 0030](rounds/0030-history-source/round.md)). A decision on an older *open* round still
+  log ([round 0030](rounds/0030-history-source/round.md)) and, since
+  [round 0036](rounds/0036-subagent-round-history/round.md), from the fenced `/api/clarity.history`
+  route over the conversation and its subagent descendants. A decision on an older *open* round still
   reaches the agent only when it collects that job.
 - **`ask_user_question` is not hidden.** The plugin adds tools; it does not compose a
   preset that removes the old one. The tool descriptions tell the agent not to use it for

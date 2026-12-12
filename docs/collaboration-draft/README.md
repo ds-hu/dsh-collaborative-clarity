@@ -23,6 +23,7 @@ artifact set, one blocking wait, one durable record.
 | 4 | [04-verification.md](04-verification.md) | What counts as a real test, and how does the trigger work? |
 | 5 | [05-draft-integrity.md](05-draft-integrity.md) | How are drafts tracked so the docs cannot lie? |
 | 6 | [06-implementation.md](06-implementation.md) | What was built, what was verified, and what is still a gap? |
+| 7 | [07-decision-archive.md](07-decision-archive.md) | How would a decided round become a commit-ready record in the repository? (proposed) |
 | — | [CONTEXT.md](CONTEXT.md) | The vocabulary, normative for this directory. |
 | — | [LEDGER.md](LEDGER.md) | Every decision made while writing these docs. |
 | — | [OPEN-QUESTIONS.md](OPEN-QUESTIONS.md) | What is still genuinely undecided, with recommendations. |
