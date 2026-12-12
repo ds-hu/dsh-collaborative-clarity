@@ -130,19 +130,27 @@ single-user interaction is proven.
 
 ## Q10 — Does a decided round get archived into the repository?
 
-**Recommendation:** yes, as a commit-ready export written when the round settles:
-`record.json` is canonical, `record.md` and `annotations.jsonl` are views rebuildable from it, and
-`ledger.jsonl` is an append-only index. The session log stays the history source — the tab never
-reads the archive, and no `/clarity/api` route returns it. See
-[07-decision-archive.md](07-decision-archive.md).
+**Answer (2026-12-13):** yes, as a **thin index** — one JSON line appended to `<dir>/ledger.jsonl`,
+where `<dir>` is an `archive` argument the agent passes on `clarity_round` / `clarity_test`:
+`GET`-less, path-carrying in the argument only, and no round directory, no canonical `record.json`,
+no artifact or screenshot copies. The line carries paths and hashes, not bytes. The session log stays
+the history source — the tab never reads the ledger, and no `/clarity/api` route returns it. See
+[07-decision-archive.md](07-decision-archive.md) and
+[round 0037](rounds/0037-decision-archive/round.md).
 
-**Open:** the root (`docs/collaboration/rounds` per [05](05-draft-integrity.md), or the existing
-`docs/collaboration-draft/rounds`), whether to implement it now, and the schema version.
+**Superseded:** the full archive — `record.json` plus rebuildable views, copied artifacts, and
+screenshots named by hash. Rejected because it adds a fourth description of bytes the artifact file,
+the log, and the round record already describe. Its variant is kept in
+[rounds/0037-decision-archive/variant-a.md](rounds/0037-decision-archive/variant-a.md).
 
-**If not:** a clone of the repository carries the ledger's index but not the evidence behind it, and
-every decided round lives only in a session log that the next machine does not have.
+**Open:** nothing about the shape. What remains is implementation 口径 — a missing directory is
+refused rather than created (07's default), and `comments` are verbatim under an 8 KiB cap that
+marks `truncated: true`.
 
-**Blocks:** no; it is a new write path and needs its own round.
+**If not built:** a clone of the repository carries no machine-written record of what the user
+pressed; every decision lives only in a session log the next machine does not have.
+
+**Blocks:** no; it is a new write path and needs its own real gate.
 
 ---
 
