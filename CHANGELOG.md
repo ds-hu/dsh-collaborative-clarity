@@ -50,7 +50,23 @@ it.
   that variant's `why` with `recommended: true`, so the record, the transcript row and the tab's
   history draw it without a rewrite. The exports are unaffected — they name the chosen variant, not
   the advice.
-- Tests: eight files, **184 tests**, green at this commit (`pnpm verify`, `pnpm check`).
+- **A decision archive:** `clarity_round` and `clarity_test` take an optional `archive` directory.
+  At settle the host appends one line to `<archive>/ledger.jsonl` — the round, the question it asked
+  (`Real test: <candidate>` for a gate), the verdict, the chosen variant, the comments (each with the
+  render hash it was written against), the artifact paths with the SHA-256 each file had when the
+  round read it, screenshot paths, the opener's session, the cwd, both timestamps, and `sha256:` over
+  the canonical JSON of the result the tool returned with the settle's own `archive` outcome removed
+  (so a retried write hashes the same). The directory is validated inside the session's working
+  directory before any round is published (`archive-outside`, `archive-missing`; an invalid or
+  unknown argument is refused, never dropped), and an absent argument writes nothing and leaves no
+  `archive` key on the result. The ledger directory and the working directory are kept off the round
+  object, so neither reaches `/clarity/api` or the SSE stream. One line per settle: the same result
+  written twice is `duplicate: true`, a different result for the same round is `archive-conflict`, a
+  failed write is `archive: { ok: false, code: "archive-write" }` and never changes the user's
+  verdict, a cancelled round writes nothing, a line over 8 KiB is truncated at a field boundary with
+  `truncated: true`, and a torn tail is skipped. No route, no browser change: the ledger is written
+  at settle and read by nothing in the plugin, so the transcript/history projection is untouched.
+- Tests: nine files, **199 tests**, green at this commit (`pnpm verify`, `pnpm check`).
 
 ## 0.6.0 — 2026-11-25
 

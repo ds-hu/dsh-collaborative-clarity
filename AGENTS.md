@@ -13,7 +13,7 @@ the rules that must not drift, and the loop for changing them.
 | [artifacts.js](artifacts.js) | Renders a variant file by extension: document, prose, or numbered source |
 | [cordis.patch.yml](cordis.patch.yml) | The one Loader row this package contributes |
 | [locale/](locale/) | Plugins-panel title and description |
-| [tests/](tests/) | Eight files, one per surface — [history.test.mjs](tests/history.test.mjs) guards the fenced history route; [scripts/run-tests.mjs](scripts/run-tests.mjs) runs them all |
+| [tests/](tests/) | Nine files, one per surface — [ledger.test.mjs](tests/ledger.test.mjs) guards the decision ledger; [history.test.mjs](tests/history.test.mjs) guards the fenced history route; [scripts/run-tests.mjs](scripts/run-tests.mjs) runs them all |
 | [docs/collaboration-draft/](docs/collaboration-draft/) | The design, the vocabulary, the ledger, and every round record |
 
 There is no build step. `index.js`, `client.js` and `artifacts.js` are the shipped files.
@@ -91,8 +91,9 @@ the obstacle.
 - **Tools.** `clarity_round` (one decision, one or two variant files, every variant's own `why` and
   exactly one `recommended: true`; what a variant gives up is carried by its `cost` and `omitted`
   rows, not by a round-level field) and `clarity_test` (candidate, the
-  prepared build, an optional command to copy, a 3–7 step scenario). Both block by default; in the
-  root conversation `blocking: false` registers the round with `ctx.jobs` and returns
+  prepared build, an optional command to copy, a 3–7 step scenario). Both take an optional `archive`
+  directory. Both block by default; in the root conversation `blocking: false` registers the round
+  with `ctx.jobs` and returns
   `{ status: "pending", roundId, jobId, recommendation }`. Without `@deepseek-ai/dsh-tool-jobs` in
   the profile, `ctx.jobs` is absent and a non-blocking request there is refused before any round is
   published. A **subagent's** `blocking: false` does not take that path: no job is registered, the
@@ -126,6 +127,22 @@ the obstacle.
   absent means the latest), settled rounds are read from the session log — and, since round 0036,
   from the fenced history route too (invariant 7) — and the host's copy is asked for once only when
   the cursor names a round neither read has landed yet.
+- **The ledger.** `clarity_round` and `clarity_test` take an optional `archive` directory, validated
+  against the session's working directory before any round is published (`archive-outside`,
+  `archive-missing`). The ledger directory and the working directory are kept in a store-side table:
+  neither is carried on the round or on `/clarity/api`. Both settle paths meet at the store's one
+  `settle`: the tab's `POST /decide`/`POST /test` and the job that collects a non-blocking round
+  resolve through it, and the job is only that waiter's collector, so one line is appended to
+  `<archive>/ledger.jsonl` there — the schema, id, kind, outcome, question, verdict, selected, note,
+  observed, comments (with the render hash each was written against), artifact paths with the
+  SHA-256 each file had when the round read it, screenshot paths, session, cwd, both timestamps, the
+  hash of the canonical result (everything the tool returned except the archive outcome), and
+  `partial`, which is `false` for every real settle because the whole result is in hand. The tail
+  (at most 256 KiB) is read before one `O_APPEND` write: the same result is `duplicate`, a
+  different one for the same id is `archive-conflict`, a failed write is a value on the result
+  (`archive-write`) and never an exception, a cancelled round writes nothing, and a line over 8 KiB
+  is truncated at a field boundary with `truncated: true`. Nothing in the plugin reads the ledger
+  back, so invariant 7 is untouched and deleting it changes nothing the tab shows.
 - **The prompt section.** `clarity:guidance` at order `2950`, inside the tool-section region. It
   carries the rules and not the mechanism: when to open a round, when the evidence is a test gate,
   and that prose derived from a draft is re-read and reconciled with the repository's other
@@ -240,8 +257,8 @@ pnpm check      # node --check on the three shipped files
 
 Each test file runs in its own Node process with inherited stdio. `node --test` is avoided
 because this sandbox denies the child process it spawns. Client tests run `client.js` in a `vm`
-with fake React runtimes rather than a DOM. Eight files cover eight surfaces; today's green run is
-**184 tests, 8/8 files** — a count, not a promise, so read the run rather than this sentence.
+with fake React runtimes rather than a DOM. Nine files cover nine surfaces; today's green run is
+**199 tests, 9/9 files** — a count, not a promise, so read the run rather than this sentence.
 
 A contract test that guards a rule should be shown to fail against the violation it guards, and
 the violation reverted byte-exact.
@@ -266,9 +283,9 @@ the fidelity map, the outcome, and the verification. [LEDGER.md](docs/collaborat
 indexes them and carries the state of each claim. Rejected variants and superseded rounds stay —
 a decision without its alternative is folklore.
 
-The latest is [round 0036](docs/collaboration-draft/rounds/0036-subagent-round-history/round.md):
-a subagent's round is attributed to its ancestors, served by the fenced history route, and folded
-into the root conversation's tab.
+The latest is [round 0037](docs/collaboration-draft/rounds/0037-decision-archive/round.md): a
+settled round leaves one machine-written line in a ledger the agent names, and the full archive it
+replaced stays on disk as that round's rejected variant.
 
 Open work is not tracked in this file. A gap that a decision produced is written down in that
 decision's round record — what is built but not yet tested, what a rejected variant would have cost,

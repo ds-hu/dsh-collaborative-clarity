@@ -1,8 +1,7 @@
 # 07 — Decision archive: one line per settled round
 
-**Status:** agreed in shape, proposed in detail — **not implemented**. No code in this repository
-writes a ledger today; this document is a contract and a set of test points, not a description of
-behaviour.
+**Status:** `built` — the host appends the line at settle, on both the tab path and the non-blocking
+job path. It is not `tested`: no human has settled a real round against a real ledger yet.
 **Decided:** 2026-12-13, in conversation: a **thin index**, written to a directory the **agent
 names**. The round that posed the choice was cancelled in the tab, and the answer came in chat;
 [round 0037](rounds/0037-decision-archive/round.md) is the record of that.
@@ -42,8 +41,9 @@ receipt — this round, this verdict, this variant, these files, at this time, i
 
 ```json
 {"schema":"clarity.ledger/1","id":"clarity-mwuo4pgt-7ebf1c","kind":"decision","outcome":"decided",
+ "question":"Which rail should hold the archive line?",
  "verdict":"accept","selected":"b","note":"…","observed":"",
- "comments":[{"variant":"b","anchor":{"kind":"text","quote":"…"},"text":"…"}],
+ "comments":[{"variant":"b","anchor":{"kind":"text","quote":"…"},"artifactHash":"…","text":"…"}],
  "artifacts":[{"position":1,"path":"docs/rounds/a.html","sha256":"sha256:…"},
               {"position":2,"path":"docs/rounds/b.html","sha256":"sha256:…"}],
  "screenshots":[],
@@ -57,36 +57,46 @@ receipt — this round, this verdict, this variant, these files, at this time, i
 | `schema` | A reader refuses an unknown major instead of guessing | — |
 | `id` | The round, and the only key to the log line it came from | — |
 | `kind` | `decision` or `test` — the two verbs are not the same claim | — |
+| `question` | What was asked: the round's decision sentence, or `Real test: <candidate>` for a gate | Why the user answered as they did |
 | `verdict` | What the user actually pressed | Why they pressed it |
 | `selected` | The chosen variant; `null` on a reject, a cancel, or a test | — |
 | `note`, `observed` | The user's own words, verbatim | Whether they thought about it |
-| `comments` | What they said about *which* part of *which* variant | Anything after the round closed |
-| `artifacts` | The files on screen **and their hash at that moment** | The bytes, once the file is edited |
+| `comments` | What they said about *which* part of *which* variant, and the `artifactHash` of the render they were looking at | Anything after the round closed |
+| `artifacts` | The files on screen, and the hash the round took when it read them (never a fresh hash at settle) | The bytes, once the file is edited |
 | `screenshots` | Paths only; the host copies nothing | An image, once the file is deleted |
 | `session` | Opener, its origin, its parent — a subagent's decision is attributable | The whole delegation tree |
 | `cwd` | Which worktree this happened in | Which branch |
 | `openedAt`, `decidedAt` | Ordering and duration | — |
-| `resultHash` | SHA-256 of the canonical JSON of the result the tool returned — the same bytes the fold reads | Anything the result did not carry |
-| `partial` | The host rebuilt the final from the settlement's detail, so comments or note are missing | — |
+| `resultHash` | SHA-256 of the canonical JSON of the result the tool returned, with the settle's own `archive` outcome removed before hashing (see below) | Anything the result did not carry |
+| `partial` | A final rebuilt from the settlement's detail rather than the full result; today's settles are complete, so this is `false` | — |
 
-A test gate uses the same line: `kind: "test"`, `question` is the candidate, `observed` is filled,
-`artifacts` is empty, `screenshots` holds the paths the user attached. A **cancelled** round writes
-nothing: a cancel is not a decision, and the log already has it.
+The artifact hash is the one the round took when it read the file — wiring it up is one pass over
+bytes that are already in hand, not a second read at settle. So an artifact edited between the round
+opening and its settlement is still described by what the user saw, and the mismatch is the reader's
+finding, never a silent repair by the writer.
+
+A test gate uses the same line: `kind: "test"`, `question` is `Real test: <candidate>`, `observed` is
+filled, `artifacts` is empty, `screenshots` holds the paths the user attached. A **cancelled** round
+writes nothing: a cancel is not a decision, and the log already has it.
 
 `resultHash` is what makes the line checkable: a log entry that no longer hashes to it is a
-detectable disagreement, not a second opinion. Canonical JSON means UTF-8, object keys sorted, no
+detectable disagreement, not a second opinion. It hashes the result the tool returned *without* the
+`archive` outcome the settle added to that same object — `archive` describes the write, and differs
+between a first write and a duplicate retry (`ok:true` versus `duplicate:true`), so including it
+would make every retry a false conflict. Canonical JSON means UTF-8, object keys sorted, no
 insignificant whitespace; hashes are written `sha256:<hex>`.
 
 ## The argument
 
 `archive: "docs/collaboration/decisions"` — a string on both tools, the directory the ledger lives
-in. Rules, enforced in `refuseUnknown` before any round is published:
+in. Rules, enforced in `archiveDirectoryOf` before any round is published (`refuseUnknown` only
+refuses a key the schema does not declare):
 
 - a non-empty string of at most 400 characters, no NUL and no control character;
-- resolved against `round.cwd`, never against the process's cwd;
-- after `realpath`, the result and the ledger file must still be under `round.cwd`
-  (`archive-outside`) — a `..`, an absolute path, a drive letter or a UNC prefix never survives
-  this, so it does not need its own rule;
+- resolved against the session's working directory, never against the process's cwd;
+- after `realpath`, the result and the ledger file must still be under that working directory
+  (`archive-outside`) — a `..`, an absolute path outside it, a drive letter or a UNC prefix never
+  survives this, so it does not need its own rule;
 - it must already be a directory (`archive-missing`). The host creates **no** directory: an agent
   that wants a new one creates it, the same way it creates any other file it writes.
 
@@ -96,13 +106,22 @@ in. Rules, enforced in `refuseUnknown` before any round is published:
    result in hand; the line is composed there and the result carries `archive: { ok: true }`.
    A failure is a value — `archive: { ok: false, code }` — and never turns an accepted round into
    an error.
-2. **A non-blocking settle writes the same line.** It runs in the job's own settle path; the line's
-   `resultHash` covers the final the host synthesized, and `partial: true` says that final is short.
-   An archive written from a detail-only rebuild must not read as a complete decision.
-3. **No tab write route.** `/clarity/api` gains no route, no `POST`, and no path parameter; the
+2. **A non-blocking settle writes the same line.** Both settle paths meet at the store's single
+   `settle`: the tab's `POST /decide` / `POST /test` and the job that collects a non-blocking round
+   resolve through it, and the job is only that waiter's collector. The line's `resultHash` covers
+   the result the settle produced.
+3. **A real settle is complete, so `partial` is `false` on the wire.** The field is kept so that a
+   settle which ever had to rebuild its final from the settlement's detail — the way history reads
+   a job whose result was never collected — cannot read as a complete decision, and must mark
+   itself instead.
+4. **No tab write route.** `/clarity/api` gains no route, no `POST`, and no path parameter; the
    browser never writes a line.
 
 ## Dedup, retry, and concurrency
+
+A round settles once: its id is generated when the round opens, and both `decide` and `test`
+require an open round, so the duplicate branch exists to guard a host bug or a hand-written line,
+not a normal retry path.
 
 - The same settle written twice appends **one** line: an existing line with the same `id` and the
   same `resultHash` is a duplicate (`archive: { ok: true, duplicate: true }`), not an error.
@@ -130,28 +149,29 @@ in. Rules, enforced in `refuseUnknown` before any round is published:
 
 Invariant 7 says the transcript row is a projection of the log and the tab's history is that
 projection read back. The ledger changes none of it: it is written, never read by the plugin; it
-duplicates no record; `resultHash` makes it attributable to the same bytes the fold sees; and
-deleting `<dir>` changes nothing the tab shows. The ledger answers a different question from
-history — history says *what was decided and when*, the ledger says *which files were on screen,
-with which hashes, in which worktree*.
+duplicates no record; `resultHash` makes it attributable to the result the fold sees, once the
+write's own `archive` outcome is set aside; and deleting `<dir>` changes nothing the tab shows. The
+ledger answers a different question from history — history says *what was decided and when*, the
+ledger says *which files were on screen, with which hashes, in which worktree*.
 
 ## Test points
 
-1. One settle writes one line, with `id`, `kind`, `verdict`, `selected`, the comments, the artifact
-   paths and hashes, the session record and `resultHash`; the file ends with a newline.
+1. One settle writes one line, with `id`, `kind`, `question`, `verdict`, `selected`, the comments
+   (render hash included), the artifact paths and hashes, the session record and `resultHash`; the
+   file ends with a newline.
 2. No `archive` argument writes no file, creates no directory, and the result carries no `archive`
    key at all — an absent argument is not an empty one.
-3. `archive` values that must be refused: an absolute path, `..`, a drive letter, a UNC prefix, a
-   non-string, a 401-character string, a directory that does not exist. Each is refused before the
-   round is published, and the refusal names the field.
+3. `archive` values that must be refused: an absolute path outside the working directory, `..`, a
+   drive letter, a UNC prefix, a non-string, a 401-character string, a directory that does not
+   exist. Each is refused before the round is published, and the refusal names the field.
 4. The same settle twice appends one line and reports `duplicate: true`.
 5. A different `resultHash` for the same `id` appends nothing and reports `archive-conflict`; the
    file is byte-identical afterwards.
 6. An unwritable directory returns the verdict with `archive: { ok: false, code: "archive-write" }`,
    and no partial line exists.
 7. A cancelled round writes no line.
-8. A subagent's non-blocking settle writes `session.origin: "subagent"` and `partial: true` when the
-   final was rebuilt from the detail.
+8. A subagent's non-blocking settle writes `session.origin: "subagent"`; a final rebuilt from the
+   settlement's detail — not reachable from today's settle paths — writes `partial: true`.
 9. A torn last line is skipped, and every earlier line still parses.
 
 ## Failure modes
@@ -183,6 +203,21 @@ deliberately does not carry a claim state: the state of the change is `LEDGER.md
   worktrees apart; a relative-to-repository value would need the repository root, which the plugin
   does not know.
 
-**This document is `agreed` in shape and `proposed` in detail, and nowhere `built`.** The round that
-implements it writes its own line; this file does not become a claim of working behaviour by being
-edited.
+## Verification
+
+`built`, not `tested`. `pnpm verify` and `pnpm check` ran green on the change that built this:
+**9/9 test files, 199 tests**, with `tests/ledger.test.mjs` (15 tests) covering the nine test points
+above plus the question on both kinds of line, the artifact hash taken at open, the render hash on
+a comment, the 8 KiB truncation, a directory link that resolves outside the working directory, and
+a regression guard that no published round carries the ledger directory or the working directory.
+Four guards were proved by breaking them and watching exactly the expected tests red — the
+post-`realpath` containment check (the link test), the `resultHash` comparison (the conflict test),
+the `question` and comment-render fields (their field tests), and the paths kept off the round (the
+SSE/API guard) — then restored byte-exact (SHA-256 of `index.js` unchanged). Three things are still
+unproven: a real round settled by a human through the tab, which is the gate the contract asks for;
+a real `clarity_test` with attached screenshots, and a detail-only final produced through a real
+jobs service rather than a direct settle; and two processes appending concurrently, where the dedup
+and torn-line behaviour is tested only against synthetic files.
+
+**This document is `built`, not `tested`.** The code writes the line; only a human-run gate promotes
+the claim, and this file does not become a claim of working behaviour by being edited.

@@ -72,7 +72,7 @@ A real round appends one row.
 | 2026-11-24 | [0030](rounds/0030-history-source/round.md) | Clarity tab 里能翻看的历史，应该是会话日志的投影，还是宿主自己记的一本账？ | accept | A（投影） | 历史里看不到 mock 本身，只看到路径；取消的轮、非阻塞的轮翻不到；更早的轮次要等聊天装载；`decided`→`tool/result` 之间靠宿主替身顶一拍 | [round](rounds/0030-history-source/round.md); tool round `clarity-mwu8ry7a-bc8285`; real test `clarity-test-mwu9kjv0-9bae6a` (**fail** → 时序修好，待重测); 九条反向验过; 120 tests | built |
 | 2026-11-24 | [0031–0035](rounds/0035-history-ui/round.md) | 历史怎么翻（一条带 / 抽屉 / 编号 / 入口）与总览放哪儿 | revise ×2 → accept ×2（A / A′ / A″） | 一条带、倒序、编号、总览钉在带子右端 | 带子横滑没有滚动条提示；编号只管会话内；下载落到下载目录；报告是快照 | [chain](rounds/0035-history-ui/round.md); tool rounds `clarity-mwunazu1-562cb0` … `clarity-mwuo4pgt-7ebf1c`; real tests `clarity-test-mwuoglp6-dc51cb` (fail) → `clarity-test-mwuok8ya-385691` (pass); 五条反向验过; 129 tests | tested |
 | 2026-12-09 | [0036](rounds/0036-subagent-round-history/round.md) | 子代理的 round 怎么到用户面前，settle 后怎么还在？ | accept | C（保留子代理归属 + 聚合读 + fenced 历史） | 子代理的 blocking:false 不再并行；历史依赖 connection/sessionQuery；真机＝用户日常使用（无读数） | [round](rounds/0036-subagent-round-history/round.md)；8 文件 184 测试（后批；记录写时 169）；`pnpm verify` | tested |
-| 2026-12-13 | [0037](rounds/0037-decision-archive/round.md) | 用户亲自做的那个决定，怎么落进代码仓库？ | cancel → 聊天里定 B | B（薄索引，目录由 agent 指定） | 不能证明当时那一版；不传目录就什么都不写；截图只留路径 | [round](rounds/0037-decision-archive/round.md)；[07](07-decision-archive.md) 已按 B 改写；未实现 | agreed |
+| 2026-12-13 | [0037](rounds/0037-decision-archive/round.md) | 用户亲自做的那个决定，怎么落进代码仓库？ | cancel → 聊天里定 B；终审 accept `clarity-mxkmq4yw-fba33d` | B（薄索引，目录由 agent 指定） | 不能证明当时那一版；不传目录就什么都不写；截图只留路径；真机未跑 | [round](rounds/0037-decision-archive/round.md)；[07](07-decision-archive.md)；9 文件 199 测试；四道闸先破后立；未跑真机 | built |
 
 ## What would move a row
 

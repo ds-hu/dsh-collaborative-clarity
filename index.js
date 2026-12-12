@@ -12,9 +12,10 @@
  * module identity and lets the plugin ship without a build or dependency tree.
  */
 
-import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { basename, isAbsolute, relative, resolve } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { appendFileSync, closeSync, fstatSync, openSync, readSync } from 'node:fs'
+import { lstat, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 import { renderArtifact } from './artifacts.js'
 
@@ -48,6 +49,18 @@ const MAX_ARTIFACT_BYTES = 400_000
 const MAX_SCREENSHOTS = 4
 const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024
 const MAX_BODY_BYTES = 36 * 1024 * 1024
+
+/** The ledger line's schema marker. A reader refuses an unknown major instead of guessing. */
+const LEDGER_SCHEMA = 'clarity.ledger/1'
+
+/** Longest accepted `archive` argument, in characters. */
+const MAX_ARCHIVE_CHARS = 400
+
+/** Largest ledger line, in UTF-8 bytes. A longer one is truncated at a field boundary. */
+const MAX_LEDGER_BYTES = 8 * 1024
+
+/** How much of a ledger's tail the duplicate check reads. */
+const LEDGER_TAIL_BYTES = 256 * 1024
 
 /**
  * The rules, published as an always-on system section.
@@ -199,6 +212,26 @@ const RESULT_SCHEMA = {
         },
       },
     },
+    archive: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        ok: { type: 'boolean' },
+        duplicate: {
+          type: 'boolean',
+          description: 'True when an identical line for this round was already in the ledger; nothing was appended.',
+        },
+        code: {
+          type: 'string',
+          enum: ['archive-write', 'archive-conflict'],
+          description:
+            'Why nothing was appended: the ledger could not be written, or this round already settled with a different result.',
+        },
+      },
+      required: ['ok'],
+      description:
+        'The outcome of the ledger append. Absent when the round carried no archive argument. A failure here never changes the user’s verdict.',
+    },
     reason: { type: 'string' },
   },
   required: ['status', 'roundId'],
@@ -218,17 +251,46 @@ export class RoundStore {
     this.waiters = new Map()
     /** @type {Set<import('node:http').ServerResponse>} */
     this.clients = new Set()
+    /**
+     * What a round's settle needs but the browser must never see, by round id.
+     *
+     * The ledger directory and the round's working directory are both filesystem
+     * paths: one is where the receipt is written, the other is where it happened.
+     * Neither belongs on the round object, which `/clarity/api` and the SSE
+     * stream publish, so both live in this side table instead.
+     * @type {Map<string, {archive?: string, cwd?: string}>}
+     */
+    this.settlements = new Map()
   }
 
   /**
    * Publish one round and notify the connected browser.
    * @param {object} round - the round to publish.
+   * @param {{archive?: string | null, cwd?: string | null}} [options] - settle-side paths, never published.
    * @returns {object} the same round.
    */
-  open(round) {
+  open(round, options = {}) {
     this.rounds.set(round.id, round)
+    const settings = options !== null && typeof options === 'object' ? options : {}
+    const archive = typeof settings.archive === 'string' && settings.archive !== '' ? settings.archive : undefined
+    const cwd = typeof settings.cwd === 'string' && settings.cwd !== '' ? settings.cwd : undefined
+    if (archive !== undefined || cwd !== undefined) this.settlements.set(round.id, { archive, cwd })
     this.broadcast('round', round)
     return round
+  }
+
+  /**
+   * The working directory a round was opened with.
+   *
+   * It is kept off the round because the round is published; the screenshot
+   * writer asks for it explicitly instead.
+   * @param {string} roundId - the round id.
+   * @returns {string} the directory, or the process directory when none was recorded.
+   */
+  cwdOf(roundId) {
+    const settlement = this.settlements.get(roundId)
+    if (settlement !== undefined && typeof settlement.cwd === 'string' && settlement.cwd !== '') return settlement.cwd
+    return process.cwd()
   }
 
   /**
@@ -282,11 +344,26 @@ export class RoundStore {
 
   /**
    * Resolve one waiter, if it is still waiting.
+   *
+   * This is the one place a settled result passes through, so it is where the
+   * ledger line is appended: both a browser verdict (`decide` / `test`) and the
+   * job that collects a non-blocking round see the result only after this runs.
+   * A cancelled result is not a decision and writes nothing.
    * @param {string} roundId - the round to settle.
    * @param {object} value - the result to hand the model.
    * @returns {void}
    */
   settle(roundId, value) {
+    const round = this.rounds.get(roundId)
+    const settlement = this.settlements.get(roundId)
+    if (
+      round !== undefined &&
+      settlement !== undefined &&
+      typeof settlement.archive === 'string' &&
+      (value.status === 'decided' || value.status === 'tested')
+    ) {
+      value.archive = appendLedgerLine(settlement.archive, ledgerLineOf(round, value, settlement))
+    }
     const entry = this.waiters.get(roundId)
     if (entry === undefined) return
     this.waiters.delete(roundId)
@@ -467,6 +544,444 @@ class HttpError extends Error {
     this.status = status
     this.code = code
   }
+}
+
+// --- the decision ledger -----------------------------------------------------
+//
+// One thin line per settled round, appended to `<dir>/ledger.jsonl` at settle.
+// It is a receipt, not a second record: it names the files the round showed, the
+// hash each had when the round read it, the user's verdict, and the hash of the
+// result the tool returned. Nothing in this plugin reads it back — deleting the
+// ledger changes nothing the tab shows — and it duplicates no record, so
+// invariant 7 is untouched.
+
+/**
+ * A refusal at the `archive` argument boundary.
+ *
+ * The message carries the stable code because a thrown tool error crosses the
+ * registry as text; the code on the error is for a host that can read it.
+ * @param {string} code - `archive-outside` or `archive-missing`.
+ * @param {string} message - the refusal, naming `arguments.archive`.
+ * @returns {Error} the error to throw.
+ */
+function archiveError(code, message) {
+  const error = new Error(message)
+  error.code = code
+  return error
+}
+
+/**
+ * Validate the tools' optional `archive` argument and resolve its directory.
+ *
+ * The rule is containment, not relativity: the directory and its
+ * `ledger.jsonl` must resolve under the round's working directory, before and
+ * after `realpath`, so `..`, an absolute path outside that directory, a drive
+ * letter and a UNC prefix are all refused by the same check. The directory must
+ * already exist — the host creates nothing for an argument — and the host
+ * creates no ledger file either until a round actually settles.
+ *
+ * @param {unknown} value - the raw argument; `undefined` when the model omitted it.
+ * @param {string} cwd - the tool call's working directory.
+ * @returns {Promise<string | null>} the real ledger directory, or null when the argument is absent.
+ */
+async function archiveDirectoryOf(value, cwd) {
+  if (value === undefined) return null
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new Error('arguments.archive must be a non-empty string')
+  }
+  if (value.length > MAX_ARCHIVE_CHARS) {
+    throw new Error(`arguments.archive is too long (max ${MAX_ARCHIVE_CHARS} characters)`)
+  }
+  if (/[\u0000-\u001f\u007f]/.test(value)) {
+    throw new Error('arguments.archive must not contain a NUL or control character')
+  }
+
+  // The lexical check first: `..`, an absolute path outside the working
+  // directory, a drive letter and a UNC prefix are refused even when the path
+  // does not exist, so a typo cannot become a different code.
+  const lexicalBase = resolve(cwd)
+  const requested = resolve(cwd, value)
+  if (!isInsideDirectory(lexicalBase, requested) || !isInsideDirectory(lexicalBase, join(requested, 'ledger.jsonl'))) {
+    throw archiveError(
+      'archive-outside',
+      `arguments.archive must stay inside the working directory (archive-outside): ${value}`,
+    )
+  }
+
+  const directory = await realDirectoryOrNull(requested)
+  if (directory === null) {
+    throw archiveError('archive-missing', `arguments.archive must name an existing directory (archive-missing): ${value}`)
+  }
+  // Then the real check: a symlinked working directory is compared by its real
+  // path too, so a legitimate archive under it is not refused, while a symlink
+  // that escapes the worktree is.
+  const base = await realDirectory(cwd)
+  if (!isInsideDirectory(base, directory) || !isInsideDirectory(base, join(directory, 'ledger.jsonl'))) {
+    throw archiveError(
+      'archive-outside',
+      `arguments.archive must stay inside the working directory (archive-outside): ${value}`,
+    )
+  }
+
+  let stats
+  try {
+    stats = await stat(directory)
+  } catch {
+    stats = null
+  }
+  if (stats === null || !stats.isDirectory()) {
+    throw archiveError('archive-missing', `arguments.archive must name an existing directory (archive-missing): ${value}`)
+  }
+  if (!(await ledgerStaysInside(base, join(directory, 'ledger.jsonl')))) {
+    throw archiveError(
+      'archive-outside',
+      `arguments.archive must keep its ledger inside the working directory (archive-outside): ${value}`,
+    )
+  }
+  return directory
+}
+
+/**
+ * The real path of a directory, falling back to its resolved spelling.
+ * @param {string} directory - the directory.
+ * @returns {Promise<string>} its real path when it can be read.
+ */
+async function realDirectory(directory) {
+  try {
+    return await realpath(directory)
+  } catch {
+    return resolve(directory)
+  }
+}
+
+/**
+ * The real path of a directory, or null when it cannot be resolved.
+ * @param {string} directory - the directory.
+ * @returns {Promise<string | null>} the real path.
+ */
+async function realDirectoryOrNull(directory) {
+  try {
+    return await realpath(directory)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Whether a path is inside a directory, by the platform's own path rules.
+ * @param {string} base - the containing directory.
+ * @param {string} target - the candidate path.
+ * @returns {boolean} true when it resolves inside (or is) `base`.
+ */
+function isInsideDirectory(base, target) {
+  const difference = relative(base, target)
+  return (
+    difference === '' ||
+    (!isAbsolute(difference) && difference !== '..' && !difference.startsWith(`..${sep}`))
+  )
+}
+
+/**
+ * Whether the ledger file itself still resolves inside the working directory.
+ *
+ * An absent file is fine — the settle creates it. A symlink is checked through
+ * `realpath`, and a broken one is refused rather than followed: writing through
+ * it would create the file wherever it points, which is exactly the escape the
+ * containment rule exists to stop.
+ * @param {string} base - the working directory's real path.
+ * @param {string} ledger - the ledger file path.
+ * @returns {Promise<boolean>} true when the ledger stays inside.
+ */
+async function ledgerStaysInside(base, ledger) {
+  try {
+    return isInsideDirectory(base, await realpath(ledger))
+  } catch (error) {
+    if (error?.code !== 'ENOENT') return false
+    try {
+      await lstat(ledger)
+      return false
+    } catch (second) {
+      return second?.code === 'ENOENT'
+    }
+  }
+}
+
+/**
+ * Serialise a value as canonical JSON: UTF-8, object keys sorted, no
+ * insignificant whitespace, arrays in order.
+ * @param {unknown} value - the value to serialise.
+ * @returns {string} its canonical JSON.
+ */
+function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item === undefined ? null : item)).join(',')}]`
+  }
+  const fields = Object.keys(value)
+    .filter((key) => value[key] !== undefined)
+    .sort()
+  return `{${fields.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`
+}
+
+/**
+ * The result a ledger line hashes: the settle value without the archive outcome.
+ *
+ * `archive` describes the write, not the decision, and it differs between a
+ * first write and a retried one (`ok:true` versus `duplicate:true`); hashing it
+ * would make every retry a false conflict. A held subagent's tool result carries
+ * `downgraded` (added after the wait), and the log entry the fold reads carries
+ * it too, so a round that will say so is hashed with it.
+ * @param {object} round - the settled round.
+ * @param {object} result - the settle value.
+ * @returns {object} the value a retry can reproduce.
+ */
+function ledgerResultOf(round, result) {
+  if (result === null || typeof result !== 'object') return result
+  const { archive: _archive, ...rest } = result
+  if (round !== null && typeof round === 'object' && round.downgraded === true) return { ...rest, downgraded: true }
+  return rest
+}
+
+/**
+ * One line's worth of a settle.
+ *
+ * Artifact hashes come from the round, which took them when it read the bytes
+ * (invariant 2's files); the ledger never re-reads an artifact at settle, so an
+ * artifact edited after the round opened is still described by what the user
+ * saw. A missing hash is written as `null`, never invented.
+ *
+ * @param {object} round - the settled round.
+ * @param {object} result - the canonical result.
+ * @param {{cwd?: string}} settlement - the settle-side paths kept off the round.
+ * @returns {object} the line, fitted to the 8 KiB cap.
+ */
+function ledgerLineOf(round, result, settlement) {
+  const kind = round.kind === 'test' ? 'test' : 'decision'
+  const session = round.session !== null && typeof round.session === 'object' ? round.session : {}
+  const createdAt = Number.isFinite(round.createdAt) ? round.createdAt : Date.now()
+  const cwd = settlement !== null && typeof settlement === 'object' ? settlement.cwd : undefined
+  const line = {
+    schema: LEDGER_SCHEMA,
+    id: typeof round.id === 'string' ? round.id : '',
+    kind,
+    outcome: typeof result.status === 'string' ? result.status : null,
+    // What the round asked. A decision round's own sentence; a test gate's
+    // `decision` is already `Real test: <candidate>`, so both kinds answer
+    // "what was decided" without a second field.
+    question: typeof round.decision === 'string' ? round.decision : '',
+    verdict: typeof result.verdict === 'string' ? result.verdict : null,
+    selected: typeof result.selected === 'string' ? result.selected : null,
+    note: typeof result.note === 'string' ? result.note : '',
+    observed: typeof result.observed === 'string' ? result.observed : '',
+    comments: ledgerCommentsOf(result.comments),
+    artifacts: kind === 'test' ? [] : ledgerArtifactsOf(round.variants),
+    screenshots: ledgerScreenshotsOf(result.screenshots),
+    session: {
+      id:
+        typeof session.id === 'string' && session.id !== ''
+          ? session.id
+          : typeof round.sessionId === 'string'
+            ? round.sessionId
+            : '',
+      origin: session.origin === 'subagent' ? 'subagent' : 'root',
+      parentSession:
+        typeof session.parentSession === 'string' && session.parentSession !== '' ? session.parentSession : null,
+    },
+    cwd: typeof cwd === 'string' && cwd !== '' ? cwd : process.cwd(),
+    openedAt: new Date(createdAt).toISOString(),
+    decidedAt: new Date().toISOString(),
+    resultHash: `sha256:${createHash('sha256').update(canonicalJson(ledgerResultOf(round, result)), 'utf8').digest('hex')}`,
+    partial: result.partial === true,
+  }
+  return fitLedgerLine(line)
+}
+
+/**
+ * The ledger's comment shape: which variant, which part of it, which render it
+ * was written against, and the words.
+ * @param {unknown} value - the result's comments.
+ * @returns {{variant: string | null, anchor: object | null, artifactHash: string | null, text: string}[]} the comments.
+ */
+function ledgerCommentsOf(value) {
+  if (!Array.isArray(value)) return []
+  return value.map((comment) => {
+    const record = comment !== null && typeof comment === 'object' ? comment : {}
+    return {
+      variant: typeof record.variantId === 'string' ? record.variantId : null,
+      anchor: record.anchor !== null && typeof record.anchor === 'object' ? record.anchor : null,
+      artifactHash: typeof record.artifactHash === 'string' ? record.artifactHash : null,
+      text: typeof record.text === 'string' ? record.text : '',
+    }
+  })
+}
+
+/**
+ * The ledger's artifact shape: position, the path the round recorded, and the
+ * hash it took when it read the bytes.
+ * @param {unknown} value - the round's variants.
+ * @returns {{position: number, path: string, sha256: string | null}[]} the artifacts.
+ */
+function ledgerArtifactsOf(value) {
+  if (!Array.isArray(value)) return []
+  return value.map((variant, index) => {
+    const record = variant !== null && typeof variant === 'object' ? variant : {}
+    return {
+      position: index + 1,
+      path: typeof record.source === 'string' ? record.source : '',
+      sha256: typeof record.sha256 === 'string' ? record.sha256 : null,
+    }
+  })
+}
+
+/**
+ * Screenshot paths only; the host copies no image into the ledger.
+ * @param {unknown} value - the result's screenshots.
+ * @returns {string[]} their paths.
+ */
+function ledgerScreenshotsOf(value) {
+  if (!Array.isArray(value)) return []
+  const paths = []
+  for (const shot of value) {
+    if (typeof shot === 'string' && shot !== '') paths.push(shot)
+    else if (shot !== null && typeof shot === 'object' && typeof shot.path === 'string' && shot.path !== '') {
+      paths.push(shot.path)
+    }
+  }
+  return paths
+}
+
+/**
+ * The UTF-8 size of a line as it will be written.
+ * @param {object} line - the line.
+ * @returns {number} its byte count.
+ */
+function ledgerBytes(line) {
+  return Buffer.byteLength(JSON.stringify(line), 'utf8')
+}
+
+/**
+ * Fit a line to the 8 KiB cap by dropping whole fields or whole comments.
+ *
+ * The user's comments are the one field that can legitimately be enormous, so
+ * they are trimmed from the tail first, one whole comment at a time — never cut
+ * inside a string, so the line stays valid JSON. The marker says the record is
+ * short, and nothing that remains is invented.
+ * @param {object} line - the full line.
+ * @returns {object} the line, with `truncated: true` only when something was dropped.
+ */
+function fitLedgerLine(line) {
+  if (ledgerBytes(line) <= MAX_LEDGER_BYTES) return line
+  const marked = (candidate) => ({ ...candidate, truncated: true })
+  const fits = (candidate) => ledgerBytes(marked(candidate)) <= MAX_LEDGER_BYTES
+
+  const fitted = { ...line, comments: line.comments.slice() }
+  while (fitted.comments.length > 0 && !fits(fitted)) fitted.comments.pop()
+  if (fits(fitted)) return marked(fitted)
+
+  fitted.note = ''
+  fitted.observed = ''
+  if (fits(fitted)) return marked(fitted)
+  fitted.screenshots = []
+  if (fits(fitted)) return marked(fitted)
+  fitted.artifacts = []
+  if (fits(fitted)) return marked(fitted)
+  // Last resort: drop optional fields, keeping what makes the line checkable —
+  // the schema, the round, the verdict and the result hash.
+  for (const key of ['session', 'cwd', 'openedAt', 'decidedAt']) {
+    delete fitted[key]
+    if (fits(fitted)) return marked(fitted)
+  }
+  return marked(fitted)
+}
+
+/**
+ * Append one line to a ledger, deduplicating and detecting conflicts first.
+ *
+ * The tail check reads at most the last 256 KiB and parses lines backwards; an
+ * unparseable line is skipped, so a torn tail costs one entry, not the file. The
+ * append itself is one `O_APPEND` write of one line — no lock, because there is
+ * none to take across two worktrees. A failed write returns a value and leaves
+ * the verdict alone.
+ *
+ * @param {string} directory - the ledger directory, already validated.
+ * @param {object} line - the line to write.
+ * @returns {{ok: boolean, duplicate?: boolean, code?: string}} the archive outcome.
+ */
+function appendLedgerLine(directory, line) {
+  const text = JSON.stringify(line)
+  try {
+    const ledger = join(directory, 'ledger.jsonl')
+    const tail = ledgerTailOf(ledger)
+    if (tail !== null) {
+      const existing = ledgerEntryFor(tail, line.id)
+      if (existing !== null) {
+        if (existing.resultHash === line.resultHash) return { ok: true, duplicate: true }
+        return { ok: false, code: 'archive-conflict' }
+      }
+    }
+    // A torn tail is its own line: separating it keeps the new line parseable
+    // instead of gluing two objects into one unreadable one.
+    const separator = tail !== null && tail.text !== '' && !tail.text.endsWith('\n') ? '\n' : ''
+    appendFileSync(ledger, `${separator}${text}\n`, { encoding: 'utf8', flag: 'a' })
+    return { ok: true }
+  } catch {
+    return { ok: false, code: 'archive-write' }
+  }
+}
+
+/**
+ * Read the tail of a ledger, or null when it does not exist yet.
+ * @param {string} ledger - the ledger file.
+ * @returns {{text: string, partialFirstLine: boolean} | null} the tail and whether it starts mid-line.
+ */
+function ledgerTailOf(ledger) {
+  let handle
+  try {
+    handle = openSync(ledger, 'r')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null
+    throw error
+  }
+  try {
+    const size = fstatSync(handle).size
+    const start = Math.max(0, size - LEDGER_TAIL_BYTES)
+    const length = size - start
+    if (length === 0) return { text: '', partialFirstLine: start > 0 }
+    const buffer = Buffer.allocUnsafe(length)
+    let read = 0
+    while (read < length) {
+      const count = readSync(handle, buffer, read, length - read, start + read)
+      if (count === 0) break
+      read += count
+    }
+    return { text: buffer.subarray(0, read).toString('utf8'), partialFirstLine: start > 0 }
+  } finally {
+    closeSync(handle)
+  }
+}
+
+/**
+ * Find the newest parseable line for one round in a ledger tail.
+ * @param {{text: string, partialFirstLine: boolean}} tail - the tail read.
+ * @param {string} id - the round id to look for.
+ * @returns {object | null} the recorded line, or null when this round is new.
+ */
+function ledgerEntryFor(tail, id) {
+  const lines = tail.text.split('\n')
+  if (tail.partialFirstLine && lines.length > 0) lines.shift()
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const raw = lines[index].trim()
+    if (raw === '') continue
+    let entry
+    try {
+      entry = JSON.parse(raw)
+    } catch {
+      continue
+    }
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue
+    if (entry.id === id) return entry
+  }
+  return null
 }
 
 /**
@@ -1116,6 +1631,7 @@ export function decisionTool(store, ctx) {
       'Each variant names one file: `.html` renders as a document, Markdown as prose, any other text file as numbered source whose lines can be annotated. Keep it self-contained — no network, no external assets, no build; show final copy, mock only the change and its immediate context, and design at 360px first. The file is the record, so it can be edited and reopened without resending it.',
       'By default the call blocks until the user accepts, requests a revision, rejects, or cancels. With `blocking: false` it returns { status: "pending", roundId, jobId, recommendation } at once and the decision arrives as a background job; collect it with `job_output` (and the job settles when the user decides). Use blocking for core design, non-blocking for a UI choice the backend does not depend on. A subagent\'s background round is held until the user answers because the job would be cancelled if the subagent is disposed first; the result carries `downgraded: true`. For a genuinely background round, open it from the root conversation.',
       'The blocking result is structured: { status, roundId, verdict, comments, note } — `reason` instead of `verdict` on a cancel, and `selected` only when the verdict is accept or revise, naming the variant it acts on.',
+      'Pass `archive` to leave one machine-written line per settle in a directory you name, committed with the pull request the decision was made for; omit it and nothing is written.',
       'In this mode, do not use ask_user_question for the decision: the round is the question.',
       'If the user requests a revision, open a new round with the changed artifact; never silently rewrite the accepted one.',
     ].join(' '),
@@ -1135,6 +1651,11 @@ export function decisionTool(store, ctx) {
           description:
             'Default true: the call waits for the decision. False returns { status: "pending", jobId } immediately; the round becomes a background job that settles when the user decides, and `job_output` collects the decision. In a subagent the background round is held until the user answers — the job would be cancelled if the subagent is disposed first — and the result carries `downgraded: true`.',
         },
+        archive: {
+          type: 'string',
+          description:
+            'Optional directory whose ledger.jsonl this round appends one line to when it settles. Relative to the session working directory; it must already exist and stay inside that directory. Omit it and nothing is written, no directory is created, and the result carries no archive field.',
+        },
       },
       required: ['decision', 'variants'],
     },
@@ -1143,9 +1664,13 @@ export function decisionTool(store, ctx) {
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
     },
     async execute(args, exec) {
-      refuseUnknown(args ?? {}, ['decision', 'context', 'variants', 'blocking'], 'arguments')
+      refuseUnknown(args ?? {}, ['decision', 'context', 'variants', 'blocking', 'archive'], 'arguments')
       const session = sessionInfoOf(ctx, exec)
-      const variants = await normaliseVariants(args.variants, workingDirectoryOf(ctx, exec))
+      const cwd = workingDirectoryOf(ctx, exec)
+      // The archive directory is validated here, before anything is published:
+      // a refused path must not leave a round for the browser to answer.
+      const archive = await archiveDirectoryOf(args.archive, cwd)
+      const variants = await normaliseVariants(args.variants, cwd)
       // Every variant carries its own why; exactly one sets `recommended: true`, and
       // that flag is the round's recommendation. normaliseVariants already refused any
       // other count, so the seat is not ambiguous here.
@@ -1165,13 +1690,17 @@ export function decisionTool(store, ctx) {
         kind: 'decision',
         sessionId: session.id,
         session,
+        // A subagent's `blocking:false` is held for the answer and the result
+        // says so; the ledger hashes the result the tool really returns.
+        downgraded: args.blocking === false && !background,
         decision: requireString(args.decision, 'decision', 500),
         context: args.context === undefined ? '' : requireString(args.context, 'context', 3_000),
         variants,
         status: 'open',
         createdAt: Date.now(),
       }
-      store.open(round)
+      // `archive` and `cwd` are settle-side paths, kept off the published round.
+      store.open(round, { archive, cwd })
       if (background) {
         const jobId = startRoundJob(ctx, store, round, exec)
         return {
@@ -1289,6 +1818,7 @@ export function testTool(store, ctx = { get: () => undefined }) {
       'Also pass a 3-7 step scenario with an expected observable, a failure signature, and a rollback.',
       'The tool blocks while the user runs the scenario. They record pass, fail, or blocked with what they observed, and may attach up to four screenshots.',
       'A pass is the only evidence that can mark the change tested. A fail is evidence too: fix, prepare again, and open a new test gate. Never call a feature done because contract tests are green.',
+      'Pass `archive` to leave one machine-written line per settle in a directory you name; omit it and nothing is written.',
     ].join(' '),
     parameters: {
       type: 'object',
@@ -1325,6 +1855,11 @@ export function testTool(store, ctx = { get: () => undefined }) {
           required: ['preconditions', 'steps', 'expected', 'failureSignature', 'rollback'],
           description: 'A person must be able to follow this without asking questions.',
         },
+        archive: {
+          type: 'string',
+          description:
+            'Optional directory whose ledger.jsonl this gate appends one line to when it settles. Relative to the session working directory; it must already exist and stay inside that directory. Omit it and nothing is written, no directory is created, and the result carries no archive field.',
+        },
       },
       required: ['candidate', 'prepared', 'scenario'],
     },
@@ -1333,7 +1868,7 @@ export function testTool(store, ctx = { get: () => undefined }) {
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
     },
     async execute(args, exec) {
-      refuseUnknown(args ?? {}, ['candidate', 'prepared', 'runThis', 'scenario'], 'arguments')
+      refuseUnknown(args ?? {}, ['candidate', 'prepared', 'runThis', 'scenario', 'archive'], 'arguments')
       const session = sessionInfoOf(ctx, exec)
       const candidate = requireString(args.candidate, 'candidate', 200)
       const prepared = args.prepared
@@ -1342,6 +1877,8 @@ export function testTool(store, ctx = { get: () => undefined }) {
         throw new Error('the prepared build did not exit 0; fix it before opening a test gate')
       }
       const cwd = workingDirectoryOf(ctx, exec)
+      // Validated before the round is published, like every other argument.
+      const archive = await archiveDirectoryOf(args.archive, cwd)
       const preparedCommand = requireString(prepared.command, 'prepared.command', 2_000).trim()
       const runThis =
         args.runThis === undefined || args.runThis === null
@@ -1370,11 +1907,11 @@ export function testTool(store, ctx = { get: () => undefined }) {
         },
         runThis,
         scenario: normalisedScenario,
-        cwd,
         status: 'open',
         createdAt: Date.now(),
       }
-      store.open(round)
+      // `archive` and `cwd` are settle-side paths, kept off the published round.
+      store.open(round, { archive, cwd })
       return await store.wait(round.id, exec.signal)
     },
   }
@@ -1538,12 +2075,15 @@ export async function normaliseVariants(value, cwd = process.cwd()) {
     const id = requireString(variant.id, `variants[${index}].id`, 40)
     if (seen.has(id)) throw new Error(`duplicate variant id: ${id}`)
     seen.add(id)
-    const { html, source } = await readArtifact(variant, index, cwd)
+    const { html, source, sha256 } = await readArtifact(variant, index, cwd)
     variants.push({
       id,
       label: variant.label === undefined ? basename(source) : requireString(variant.label, `variants[${index}].label`, 120),
       html,
       source,
+      // The hash of the bytes that were just read, so a ledger line can describe
+      // what the user saw even if the file is edited before the round settles.
+      sha256,
       note: variant.note === undefined ? '' : requireString(variant.note, `variants[${index}].note`, 500),
       real: normaliseStrings(variant.real, `variants[${index}].real`, 500, 0),
       mocked: normaliseStrings(variant.mocked, `variants[${index}].mocked`, 500, 0),
@@ -1567,7 +2107,7 @@ export async function normaliseVariants(value, cwd = process.cwd()) {
  * @param {object} variant - the model's variant.
  * @param {number} index - its position, for diagnostics.
  * @param {string} cwd - directory for relative paths.
- * @returns {Promise<{html: string, source: string}>} the rendered document and its path.
+ * @returns {Promise<{html: string, source: string, sha256: string}>} the rendered document, its path, and the bytes' hash.
  */
 async function readArtifact(variant, index, cwd) {
   const requested = requireString(variant.path, `variants[${index}].path`, 2_000)
@@ -1588,7 +2128,8 @@ async function readArtifact(variant, index, cwd) {
   if (text.trim() === '') throw new Error(`variants[${index}].path is empty: ${absolute}`)
   const inside = !relative(cwd, absolute).startsWith('..')
   const source = inside ? relative(cwd, absolute).split('\\').join('/') : absolute
-  return { html: renderArtifact({ path: source, text }), source }
+  const sha256 = `sha256:${createHash('sha256').update(bytes).digest('hex')}`
+  return { html: renderArtifact({ path: source, text }), source, sha256 }
 }
 
 /**
@@ -1745,7 +2286,10 @@ export function registerApi(ctx, store) {
             throw new HttpError(400, 'bad-request', 'fail and blocked need an observation')
           }
           const round = store.requireOpen(roundId)
-          const screenshots = await saveScreenshots(round, body.screenshots)
+          // The working directory is kept off the round (it is published); the
+          // store still knows it, and the screenshot writer is the one caller
+          // that needs it.
+          const screenshots = await saveScreenshots(store.cwdOf(round.id), round.id, body.screenshots)
           const result = store.test(roundId, { verdict, observed, screenshots })
           sendJson(res, 200, { ok: true, result })
           return
@@ -1825,11 +2369,12 @@ async function readBody(req) {
  * the project (`.clarity/screenshots/<round>/`) so the paths stay readable and
  * the files are easy to delete.
  *
- * @param {object} round - the open test round, carrying its working directory.
+ * @param {string} cwd - the round's working directory, kept off the round itself.
+ * @param {string} roundId - the round the shots belong to.
  * @param {unknown} value - the browser's `screenshots` array.
  * @returns {Promise<{path: string, bytes: number}[]>} the written files.
  */
-async function saveScreenshots(round, value) {
+async function saveScreenshots(cwd, roundId, value) {
   if (value === undefined) return []
   if (!Array.isArray(value)) throw new HttpError(400, 'bad-request', 'screenshots must be an array')
   if (value.length > MAX_SCREENSHOTS) {
@@ -1837,8 +2382,7 @@ async function saveScreenshots(round, value) {
   }
   if (value.length === 0) return []
 
-  const cwd = typeof round.cwd === 'string' && round.cwd !== '' ? round.cwd : process.cwd()
-  const directory = resolve(cwd, '.clarity', 'screenshots', round.id)
+  const directory = resolve(cwd, '.clarity', 'screenshots', roundId)
 
   // Validate and decode every shot before touching the disk: a refused gate must
   // not leave half its screenshots behind.

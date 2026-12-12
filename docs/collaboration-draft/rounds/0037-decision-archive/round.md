@@ -1,8 +1,8 @@
 # 0037 — 用户亲自做的那个决定，怎么落进代码仓库
 
-**Status:** agreed（形状已拍板；**未实现**）
-**Date:** 2026-12-09 开轮 → 2026-12-13 在聊天里拍板
-**Real test:** 无（没有可跑的东西）
+**Status:** built（形状 agreed；实现在 `index.js` + `tests/ledger.test.mjs`，**未跑真机**）
+**Date:** 2026-12-09 开轮 → 2026-12-13 在聊天里拍板，同日实现
+**Real test:** 无（要补一次真 settle，见 Verification）
 
 ## Decision
 
@@ -37,15 +37,29 @@ artifact 源文件（invariant 2 说它就是记录）、会话日志里的 `too
 - **不传 `archive` 就什么都不写。** 这是有意的：落档要求 agent 明确指定目录，不靠一个默认路径
   悄悄往仓库里写文件。
 
-## 还没做的
+## 落地（2026-12-13）
 
-[07-decision-archive.md](../../07-decision-archive.md) 已按 B 改写：一行里放哪些字段、
-`archive` 参数的校验规则、settle 时写、`resultHash` 怎么算、重复 settle 怎么去重、
-torn line 怎么读。文档状态仍是 `proposed`；代码一行没写。
+[07-decision-archive.md](../../07-decision-archive.md) 是实现的契约，状态 `built`：`clarity_round` /
+`clarity_test` 上的可选 `archive` 目录、发布前的校验（`archive-outside`、`archive-missing`）、
+两条 settle 路径汇到 store 的同一个 `settle`、追加一行 JSON。实现时补了契约漏掉的两样：
 
-实现之后要补的是一行真的落进仓库——`clarity_test` 那种真机闸门：真 settle 一轮，
-`ledger.jsonl` 里多一行，用户看一眼那行对不对。
+- **`question`**：这一轮问的是什么。没有它，`ledger.jsonl` 里只有「accept / 选了 b」，
+  想不起来问的是什么；测试轮的值是 `Real test: <candidate>`。
+- **批注上的 `artifactHash`**：这条批注是针对哪一版渲染写的。接口本来就收这个字段，
+  原来的线把它丢了。
+
+archive 目录和 `cwd` 都放在 store 的侧表里，不上 round、不上 `/clarity/api`、不进 SSE——
+同一份代码的注释说路径不该出现在这两个地方，reviewer 抓到我们一度把 `cwd` 放了上去，现在有回归闸。
+
+契约本身用 `clarity_round` 终审过一次（`clarity-mxkmq4yw-fba33d`，accept，工件就是 07 全文），
+没有第二个变体：要审的是这一份，不是再选一次。
 
 ## Verification
 
-没有。本轮没有实现任何代码，也没有跑过任何闸门；`07` 的测试点是设计，不是通过了的断言。
+`built`，不是 `tested`：**9 个文件 199 条**合同测试全绿（`tests/ledger.test.mjs` 15 条），
+`pnpm verify` / `pnpm check` 退出 0。四道闸先破后立，每次按字节还原：`realpath` 包含检查、
+`resultHash` 比较、`question` 与批注渲染字段、路径不上 round。
+
+**真机没跑。** 要补的是：真 settle 一轮，仓库里的 `ledger.jsonl` 多一行，用户看一眼那行对不对。
+另外三件事只在合成文件上验过——真 `clarity_test` 带截图；真 jobs 服务产出的 detail-only final
+（今天是直接 settle 模拟的，所以线上的 `partial` 永远是 `false`）；两个进程同时追加。

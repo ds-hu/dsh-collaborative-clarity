@@ -317,15 +317,17 @@ test('screenshots are written under the project and returned as paths', async ()
   const root = await mkdtemp(join(tmpdir(), 'clarity-shots-'))
   try {
     const store = new RoundStore()
-    store.open({
-      id: 't2',
-      kind: 'test',
-      sessionId: 's1',
-      decision: 'Real test',
-      status: 'open',
-      createdAt: Date.now(),
-      cwd: root,
-    })
+    store.open(
+      {
+        id: 't2',
+        kind: 'test',
+        sessionId: 's1',
+        decision: 'Real test',
+        status: 'open',
+        createdAt: Date.now(),
+      },
+      { cwd: root },
+    )
     const handler = mount(store)
     const response = fakeResponse()
     await handler(
@@ -356,15 +358,17 @@ test('a screenshot that is not an image data URL is refused', async () => {
   const root = await mkdtemp(join(tmpdir(), 'clarity-shots-'))
   try {
     const store = new RoundStore()
-    store.open({
-      id: 't3',
-      kind: 'test',
-      sessionId: 's1',
-      decision: 'Real test',
-      status: 'open',
-      createdAt: Date.now(),
-      cwd: root,
-    })
+    store.open(
+      {
+        id: 't3',
+        kind: 'test',
+        sessionId: 's1',
+        decision: 'Real test',
+        status: 'open',
+        createdAt: Date.now(),
+      },
+      { cwd: root },
+    )
     const handler = mount(store)
     const response = fakeResponse()
     await handler(
