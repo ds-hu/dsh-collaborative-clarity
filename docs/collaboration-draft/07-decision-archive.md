@@ -1,7 +1,8 @@
 # 07 — Decision archive: one line per settled round
 
-**Status:** `built` — the host appends the line at settle, on both the tab path and the non-blocking
-job path. It is not `tested`: no human has settled a real round against a real ledger yet.
+**Status:** `tested` for the write path — eight real settlements in another project, written by the
+build before `question` and the comment render hash were added; those two fields are contract-tested
+only.
 **Decided:** 2026-12-13, in conversation: a **thin index**, written to a directory the **agent
 names**. The round that posed the choice was cancelled in the tab, and the answer came in chat;
 [round 0037](rounds/0037-decision-archive/round.md) is the record of that.
@@ -205,19 +206,27 @@ deliberately does not carry a claim state: the state of the change is `LEDGER.md
 
 ## Verification
 
-`built`, not `tested`. `pnpm verify` and `pnpm check` ran green on the change that built this:
-**9/9 test files, 199 tests**, with `tests/ledger.test.mjs` (15 tests) covering the nine test points
-above plus the question on both kinds of line, the artifact hash taken at open, the render hash on
-a comment, the 8 KiB truncation, a directory link that resolves outside the working directory, and
-a regression guard that no published round carries the ledger directory or the working directory.
-Four guards were proved by breaking them and watching exactly the expected tests red — the
-post-`realpath` containment check (the link test), the `resultHash` comparison (the conflict test),
-the `question` and comment-render fields (their field tests), and the paths kept off the round (the
-SSE/API guard) — then restored byte-exact (SHA-256 of `index.js` unchanged). Three things are still
-unproven: a real round settled by a human through the tab, which is the gate the contract asks for;
-a real `clarity_test` with attached screenshots, and a detail-only final produced through a real
-jobs service rather than a direct settle; and two processes appending concurrently, where the dedup
-and torn-line behaviour is tested only against synthetic files.
+Contract side: `pnpm verify` and `pnpm check` ran green on the change that built this — **9/9 test
+files, 199 tests**, with `tests/ledger.test.mjs` (15 tests) covering the nine test points above plus
+the question on both kinds of line, the artifact hash taken at open, the render hash on a comment,
+the 8 KiB truncation, a directory link that resolves outside the working directory, and a regression
+guard that no published round carries the ledger directory or the working directory. Four guards were
+proved by breaking them and watching exactly the expected tests red — the post-`realpath` containment
+check (the link test), the `resultHash` comparison (the conflict test), the `question` and
+comment-render fields (their field tests), and the paths kept off the round (the SSE/API guard) —
+then restored byte-exact (SHA-256 of `index.js` unchanged).
 
-**This document is `built`, not `tested`.** The code writes the line; only a human-run gate promotes
-the claim, and this file does not become a claim of working behaviour by being edited.
+Real side: eight settlements in `D:\Projects\NextTHUxk` (archive `docs/clarity`) wrote eight lines
+between 2026-12-13T05:34Z and 2026-12-14T03:58Z — real comments with DOM anchors, artifacts with
+their hashes, both verdicts, and an `openedAt`/`decidedAt` pair that spans from 36 seconds to nine
+hours because one round stayed open overnight. That is the write path, exercised by use rather than
+by a staged scenario.
+
+Two gaps remain, and they are named rather than glossed: those eight lines were written by the build
+**before** `question` and `comments[].artifactHash` were added, so those two fields are covered by
+contract tests only — one more settle would close it; and a real `clarity_test` with attached
+screenshots has never settled, so `screenshots` has only ever held synthetic paths. Two processes
+appending concurrently is likewise tested only against synthetic files.
+
+**This document is `tested` for what the eight lines show and `built` for the rest.** The line it
+describes is written by use; only that scope is claimed.

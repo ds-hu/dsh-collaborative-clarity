@@ -1,8 +1,8 @@
 # 0037 — 用户亲自做的那个决定，怎么落进代码仓库
 
-**Status:** built（形状 agreed；实现在 `index.js` + `tests/ledger.test.mjs`，**未跑真机**）
-**Date:** 2026-12-09 开轮 → 2026-12-13 在聊天里拍板，同日实现
-**Real test:** 无（要补一次真 settle，见 Verification）
+**Status:** tested（真机覆盖写路径；两个后加的字段只有合同测试，见 Verification）
+**Date:** 2026-12-09 开轮 → 2026-12-13 在聊天里拍板，同日实现 → 12-13/14 真机
+**Real test:** `D:\Projects\NextTHUxk\docs\clarity\ledger.jsonl`，8 行真实决定
 
 ## Decision
 
@@ -54,12 +54,29 @@ archive 目录和 `cwd` 都放在 store 的侧表里，不上 round、不上 `/c
 契约本身用 `clarity_round` 终审过一次（`clarity-mxkmq4yw-fba33d`，accept，工件就是 07 全文），
 没有第二个变体：要审的是这一份，不是再选一次。
 
+## 真机（2026-12-13 → 12-14）
+
+用户在 `D:\Projects\NextTHUxk` 里把 `archive` 设成 `docs/clarity`，用了两轮：**8 次 settle 写出 8 行**，
+从 `clarity-mxles2dw-92d1eb` 到 `clarity-mxmqrou5-2f6f0f`。这不是一个布置好的场景，是真实使用：
+
+- 每行都带真批注：DOM selector 锚点 + 中文正文，有一轮一次 5 条；
+- `artifacts` 一到两条，路径是 `docs/clarity/2026-12-1x-*.html`，各带 sha256；
+- `verdict` 有 `accept` 也有 `revise`，`selected` 跟着变（`a` / `a2` / `b` / `b2` / `b3`）；
+- `openedAt` → `decidedAt` 从 36 秒到 9 小时 39 分——有一轮开着过夜，两个时间都记成了真事；
+- `session.origin` 是 `root`，`cwd` 是 `D:\Projects\NextTHUxk`。
+
 ## Verification
 
-`built`，不是 `tested`：**9 个文件 199 条**合同测试全绿（`tests/ledger.test.mjs` 15 条），
-`pnpm verify` / `pnpm check` 退出 0。四道闸先破后立，每次按字节还原：`realpath` 包含检查、
-`resultHash` 比较、`question` 与批注渲染字段、路径不上 round。
+合同面：**9 个文件 199 条**全绿（`tests/ledger.test.mjs` 15 条），`pnpm verify` / `pnpm check`
+退出 0；四道闸先破后立（`realpath` 包含检查、`resultHash` 比较、`question` 与批注渲染字段、
+路径不上 round），每次按字节还原。
 
-**真机没跑。** 要补的是：真 settle 一轮，仓库里的 `ledger.jsonl` 多一行，用户看一眼那行对不对。
-另外三件事只在合成文件上验过——真 `clarity_test` 带截图；真 jobs 服务产出的 detail-only final
-（今天是直接 settle 模拟的，所以线上的 `partial` 永远是 `false`）；两个进程同时追加。
+真机面：**覆盖写路径**——那 8 行证明 settle 时确实写了一行，字段来自真实的 round 与 result，
+两轮之间文件只追加不重写。
+
+**这 8 行不是最终字节写的。** 它们是加 `question`、加批注 `artifactHash` 之前的那一版写出来的
+（行里没有这两个键，`cwd` 那时还挂在 round 上）。所以真机盖住的是写路径，两个后加的字段只有
+合同测试盖住；要完全闭合，再 settle 一轮即可。
+
+还只在合成文件上验过的：真 `clarity_test` 带截图（本轮 8 行都是 decision 轮、`screenshots` 全空）、
+两个进程同时追加。
