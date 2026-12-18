@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 — 2026-12-18
 
 A subagent's round now reaches the user, and a settled round survives the conversation that opened
 it.
@@ -41,7 +41,9 @@ it.
   aborted request answers `499 history-aborted` instead of walking a tree whose reader has gone.
   In the tab the read runs on mount and on SSE `open` / `decided` / `tested` — never on `round` —
   behind a 250ms trailing debounce and a single in-flight read, and a pending first read shows
-  `Reading round…` rather than an empty tab. Built; a real-tab measurement is still owed.
+  `Reading round…` rather than an empty tab. Used in a real tab for several days after this landed:
+  the stall did not return and the tab's history read normally. No number was taken, so this is
+  tested by use rather than measured.
 - **Breaking:** variants use `why` + `recommended`; the `recommendation` string is retired. Every
   variant carries its own `why` (one non-empty sentence, 1–1000 characters), `recommended` is a
   boolean, and exactly one variant must set it `true` — that variant is the round's recommendation.
@@ -66,6 +68,13 @@ it.
   verdict, a cancelled round writes nothing, a line over 8 KiB is truncated at a field boundary with
   `truncated: true`, and a torn tail is skipped. No route, no browser change: the ledger is written
   at settle and read by nothing in the plugin, so the transcript/history projection is untouched.
+  Eight real settlements in another project wrote eight lines between 12-13 and 12-14 — comments
+  with DOM anchors, artifacts with their hashes, both verdicts, one round left open overnight — so
+  the write path is tested by use; those eight lines came from the build before `question` and the
+  comment render hash were added, and `screenshots` has never held a real path, so both are
+  contract-tested only.
+- **Compatibility:** verified on Node.js 24.24 with DSH 0.3.0-rc.4 after both were upgraded — the
+  plugin loads, the tab reads history, and rounds settle as before.
 - Tests: nine files, **199 tests**, green at this commit (`pnpm verify`, `pnpm check`).
 
 ## 0.6.0 — 2026-11-25

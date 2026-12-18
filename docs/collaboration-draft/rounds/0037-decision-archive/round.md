@@ -65,6 +65,9 @@ archive 目录和 `cwd` 都放在 store 的侧表里，不上 round、不上 `/c
 - `openedAt` → `decidedAt` 从 36 秒到 9 小时 39 分——有一轮开着过夜，两个时间都记成了真事；
 - `session.origin` 是 `root`，`cwd` 是 `D:\Projects\NextTHUxk`。
 
+12-18：Node.js 与 DSH 升级之后（Node 24.24 / DSH 0.3.0-rc.4），插件照常工作，用户实测确认。
+这一条确认的是**兼容性**，不是下面那 8 行——那 8 行是升级之前写的。
+
 ## Verification
 
 合同面：**9 个文件 199 条**全绿（`tests/ledger.test.mjs` 15 条），`pnpm verify` / `pnpm check`
